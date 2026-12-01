@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """Вкладка «Переписка»: письма проекта из Mail.ru, треды, статусы, риски,
-привязка к заказам, извлечённые данные, вложения → импорт КП, обмен с облаком,
-аналитика (надёжность поставщиков, инвойсы без заказа, цены из писем).
+привязка к заказам И счетам (ЗАКУПКИ РОССИЯ), извлечённые данные,
+вложения → импорт КП, обмен с облаком, аналитика, правка полей в таблице.
 """
 import os
 import threading
@@ -22,6 +22,7 @@ class CorrespondenceTab(BaseTab):
         self.mail_db = getattr(app, "mail_db", None)
         self._row_id = {}
         self._busy = False
+        self._mail_inline = None
         self.create_ui()
 
     # ==================================================================
@@ -32,7 +33,7 @@ class CorrespondenceTab(BaseTab):
                      ("Синхронизация", self.sync_cloud),
                      ("Настройка почты", self.open_settings),
                      ("Разобрать", self.parse_selected),
-                     ("В заказ…", self.link_order_dialog),
+                     ("В заказ/счёт…", self.link_order_dialog),
                      ("Отметить отвеченным", self.mark_replied),
                      ("Удалить из списка", self.delete_msg)):
             ttk.Button(top, text=t, command=c).pack(side=tk.LEFT, padx=2)
@@ -87,16 +88,20 @@ class CorrespondenceTab(BaseTab):
         ttk.Button(flt, text="Сброс", command=self.reset_filters).pack(side=tk.LEFT, padx=6)
 
         # --- письма ---
-        tf = ttk.LabelFrame(self.parent, text="Письма проекта", padding=6)
+        tf = ttk.LabelFrame(self.parent, text="Письма проекта  ·  двойной клик — правка поля "
+                                              "(Направление, Статус, ⚑, Заметка), связь — окно выбора",
+                            padding=6)
         tf.pack(fill="both", expand=True, padx=6, pady=4)
-        cols = ("date", "sender", "subject", "type", "status", "flags", "link", "att", "thread")
+        cols = ("date", "sender", "subject", "type", "status", "flags", "link", "att", "thread", "note")
         self.tree = ttk.Treeview(tf, columns=cols, show="headings", height=9)
-        for c, t, w in (("date", "Дата", 115), ("sender", "От кого", 180),
-                        ("subject", "Тема", 340), ("type", "Направление", 130),
-                        ("status", "Статус", 105), ("flags", "⚑", 50),
-                        ("link", "🔗 заказ", 80), ("att", "📎", 40), ("thread", "▸", 45)):
+        for c, t, w in (("date", "Дата", 115), ("sender", "От кого", 170),
+                        ("subject", "Тема", 300), ("type", "Направление", 125),
+                        ("status", "Статус", 100), ("flags", "⚑", 45),
+                        ("link", "🔗 связь", 95), ("att", "📎", 38), ("thread", "▸", 40),
+                        ("note", "Заметка", 200)):
             self.tree.heading(c, text=t)
-            self.tree.column(c, width=w, anchor="w" if c in ("sender", "subject", "type") else "center")
+            self.tree.column(c, width=w,
+                             anchor="w" if c in ("sender", "subject", "type", "note") else "center")
         vs = ttk.Scrollbar(tf, orient=tk.VERTICAL, command=self.tree.yview)
         hs = ttk.Scrollbar(tf, orient=tk.HORIZONTAL, command=self.tree.xview)
         self.tree.configure(yscroll=vs.set, xscroll=hs.set)
@@ -109,8 +114,8 @@ class CorrespondenceTab(BaseTab):
         self.tree.tag_configure("closed", foreground="#888888")
         self.tree.tag_configure("out", foreground="#0a58ca")
         self.tree.bind("<<TreeviewSelect>>", self.on_select)
+        self.tree.bind("<Double-1>", self.on_tree_double_click)
 
-        # --- действия над выбранным ---
         af = ttk.Frame(self.parent)
         af.pack(fill="x", padx=6)
         ttk.Label(af, text="Направление:").pack(side=tk.LEFT, padx=(4, 3))
@@ -129,7 +134,6 @@ class CorrespondenceTab(BaseTab):
         self.e_note.pack(side=tk.LEFT)
         ttk.Button(af, text="Сохранить", command=self.save_note).pack(side=tk.LEFT, padx=4)
 
-        # --- низ: текст / вложения / извлечено / цепочка ---
         nb = ttk.Notebook(self.parent)
         nb.pack(fill="both", expand=True, padx=6, pady=4)
         t_text = ttk.Frame(nb, padding=6)
@@ -203,6 +207,17 @@ class CorrespondenceTab(BaseTab):
         sel = self.tree.selection()
         return self._row_id.get(sel[-1]) if sel else None
 
+    def _reselect(self, mid):
+        for iid, v in self._row_id.items():
+            if v == mid:
+                try:
+                    self.tree.selection_set(iid)
+                    self.tree.see(iid)
+                    self.on_select()
+                except Exception:
+                    pass
+                break
+
     def reset_filters(self):
         self.c_type.set("Все")
         self.c_dir.set("Все")
@@ -254,11 +269,17 @@ class CorrespondenceTab(BaseTab):
                 tags.append("closed")
             if r["direction"] == "Исходящее":
                 tags.append("out")
+            if r["order_batch_id"]:
+                link = f'Заказ №{r["order_batch_id"]}'
+            elif r["spec_id"]:
+                link = f'Счёт #{r["spec_id"]}'
+            else:
+                link = ""
             iid = self.tree.insert("", tk.END, tags=tuple(tags), values=(
                 r["date_sent"] or r["date_iso"], r["sender"], r["subject"],
-                r["work_type"] or "—", r["status"], flags,
-                f'№{r["order_batch_id"]}' if r["order_batch_id"] else "",
-                r["att_count"] or "", f'▸{r["thread_n"]}' if (r["thread_n"] or 1) > 1 else ""))
+                r["work_type"] or "—", r["status"], flags, link,
+                r["att_count"] or "", f'▸{r["thread_n"]}' if (r["thread_n"] or 1) > 1 else "",
+                r["note"] or ""))
             self._row_id[iid] = r["id"]
         s = self.mail_db.stats(pid)
         self.lbl_summary.config(
@@ -278,6 +299,185 @@ class CorrespondenceTab(BaseTab):
         for tv in (self.att_tree, self.ext_tree, self.th_tree):
             for i in tv.get_children():
                 tv.delete(i)
+
+    # ==================================================================
+    # ИНЛАЙН-РЕДАКТИРОВАНИЕ таблицы писем
+    # ==================================================================
+    _MAIL_EDIT_COLS = {
+        3: ("work_type", "worktype"),
+        4: ("status", "status"),
+        9: ("note", "text"),
+    }
+    _MAIL_INFO = {
+        0: "Дата — из письма, не редактируется.",
+        1: "Отправитель — из письма, не редактируется.",
+        2: "Тема — из письма, не редактируется.",
+        7: "Вложения — смотрите вкладку «Вложения».",
+        8: "Цепочка переписки — смотрите вкладку «Цепочка».",
+    }
+
+    def on_tree_double_click(self, event):
+        tree = self.tree
+        if tree.identify_region(event.x, event.y) != "cell":
+            return
+        row, col = tree.identify_row(event.y), tree.identify_column(event.x)
+        if not row or not col or row not in self._row_id:
+            return
+        idx = int(col.replace("#", "")) - 1
+        if idx == 6:                       # связь → окно выбора заказа/счёта
+            self.on_select()
+            self.link_order_dialog()
+            return "break"
+        if idx == 5:                       # ⚑ — переключить «требует ответа»
+            mid = self._row_id[row]
+            m = self.mail_db.get_message(mid)
+            self.mail_db.set_field(mid, "needs_reply", 0 if m.get("needs_reply") else 1)
+            self.load_messages()
+            self._reselect(mid)
+            return "break"
+        if idx in self._MAIL_INFO:
+            messagebox.showinfo("Поле письма", self._MAIL_INFO[idx], parent=self.root)
+            return "break"
+        self._mail_inline_begin(row, col, idx)
+        return "break"
+
+    def _mail_editor_values(self, kind):
+        if kind == "worktype":
+            return self._types()
+        if kind == "status":
+            return MAIL_STATUSES
+        return []
+
+    def _mail_inline_begin(self, row, col, idx, _retry=False):
+        spec = self._MAIL_EDIT_COLS.get(idx)
+        if not spec:
+            return
+        self._mail_inline_cancel()
+        tree = self.tree
+        try:
+            if not tree.exists(row):
+                return
+            box = tree.bbox(row, col)
+        except Exception:
+            return
+        if not box:
+            if not _retry:
+                try:
+                    tree.see(row)
+                except Exception:
+                    pass
+                self.root.after(60, lambda: self._mail_inline_begin(row, col, idx, True))
+            return
+        x, y, w, h = box
+        field, kind = spec
+        values = list(tree.item(row)["values"])
+        old = values[idx] if idx < len(values) else ""
+        if str(old) == "—":
+            old = ""
+        if kind in ("worktype", "status"):
+            ed = ttk.Combobox(tree, values=self._mail_editor_values(kind), state="readonly")
+            ed.set(old)
+            ed.place(x=x, y=y, width=max(w, 160), height=h)
+            ed.focus_set()
+            ed.bind("<<ComboboxSelected>>", lambda e: self._mail_inline_commit())
+            self.root.after(30, lambda w=ed: self._mail_post(w))
+            combo = True
+        else:
+            ed = ttk.Entry(tree)
+            ed.insert(0, str(old))
+            ed.select_range(0, tk.END)
+            ed.place(x=x, y=y, width=max(w, 220), height=h)
+            ed.focus_set()
+            combo = False
+        ed.bind("<Return>", lambda e: self._mail_inline_commit())
+        ed.bind("<Escape>", lambda e: self._mail_inline_cancel())
+        ed.bind("<FocusOut>", lambda e, w=ed: self._mail_focus_out(w))
+        self._mail_inline = {"widget": ed, "entry": ed, "row": row, "idx": idx,
+                             "field": field, "old": str(old), "combo": combo,
+                             "mid": self._row_id.get(row)}
+
+    def _mail_post(self, ed):
+        info = self._mail_inline
+        if not info or info["entry"] is not ed:
+            return
+        try:
+            ed.tk.call("ttk::combobox::Post", ed)
+        except tk.TclError:
+            try:
+                ed.event_generate("<Alt-Down>")
+            except Exception:
+                pass
+
+    def _mail_combo_busy(self, ed):
+        try:
+            pop = ed.tk.call("ttk::combobox::PopdownWindow", ed)
+        except Exception:
+            return False
+        try:
+            if pop and int(ed.tk.call("winfo", "ismapped", pop)):
+                return True
+        except Exception:
+            pass
+        try:
+            f = self.focus_get()
+            if f is not None and pop and str(f).startswith(str(pop)):
+                return True
+        except Exception:
+            pass
+        return False
+
+    def _mail_focus_out(self, ed):
+        info = self._mail_inline
+        if not info or info["entry"] is not ed:
+            return
+
+        def check():
+            cur = self._mail_inline
+            if not cur or cur["entry"] is not ed:
+                return
+            if cur.get("combo") and self._mail_combo_busy(ed):
+                return
+            try:
+                if self.focus_get() is ed:
+                    return
+            except Exception:
+                pass
+            self._mail_inline_commit()
+        self.root.after(180, check)
+
+    def _mail_inline_cancel(self):
+        info = self._mail_inline
+        self._mail_inline = None
+        if info:
+            try:
+                info["widget"].destroy()
+            except Exception:
+                pass
+
+    def _mail_inline_commit(self):
+        info = self._mail_inline
+        if not info:
+            return "break"
+        self._mail_inline = None
+        try:
+            value = info["entry"].get().strip()
+        except Exception:
+            value = info["old"]
+        try:
+            info["widget"].destroy()
+        except Exception:
+            pass
+        if value == info["old"] or info["mid"] is None:
+            return "break"
+        try:
+            self.mail_db.set_field(info["mid"], info["field"], value)
+            self.app.log_action(f"Переписка: письмо #{info['mid']} · {info['field']} = {value}")
+            mid = info["mid"]
+            self.load_messages()
+            self._reselect(mid)
+        except Exception as e:
+            messagebox.showerror("Ошибка", f"Не удалось сохранить:\n{e}", parent=self.root)
+        return "break"
 
     # ==================================================================
     def on_select(self, event=None):
@@ -342,6 +542,7 @@ class CorrespondenceTab(BaseTab):
             self.mail_db.set_field(self._row_id[iid], "work_type", t)
         self.app.log_action(f"Переписка: направление «{t}» присвоено {len(sel)} письмам")
         self.load_messages()
+        self._reselect(mid)
 
     def apply_status(self):
         mid = self._sel_id()
@@ -351,12 +552,14 @@ class CorrespondenceTab(BaseTab):
         for iid in self.tree.selection():
             self.mail_db.set_status(self._row_id[iid], s)
         self.load_messages()
+        self._reselect(mid)
 
     def apply_needs(self):
         mid = self._sel_id()
         if mid:
             self.mail_db.set_field(mid, "needs_reply", 1 if self.v_needs.get() else 0)
             self.load_messages()
+            self._reselect(mid)
 
     def mark_replied(self):
         mid = self._sel_id()
@@ -366,12 +569,15 @@ class CorrespondenceTab(BaseTab):
         for iid in self.tree.selection():
             self.mail_db.mark_replied(self._row_id[iid])
         self.load_messages()
+        self._reselect(mid)
 
     def save_note(self):
         mid = self._sel_id()
         if mid:
             self.mail_db.set_field(mid, "note", self.e_note.get().strip())
             self.lbl_state.config(foreground="#198754", text="✓ заметка сохранена")
+            self.load_messages()
+            self._reselect(mid)
 
     def delete_msg(self):
         sel = self.tree.selection()
@@ -415,7 +621,7 @@ class CorrespondenceTab(BaseTab):
             m["body"] = self.mail_db.get_body(mid)
             info = apply_to_message(self.mail_db, self.db_manager, mid, m, self._types())
             self.load_messages()
-            self.on_select()
+            self._reselect(mid)
             found = ", ".join(f"{k}: {v}" for k, v in info["counts"].items()) or "ничего"
             msg = f"Направление: {info['type']}\nНайдено: {found}"
             if info["batch_id"]:
@@ -428,43 +634,80 @@ class CorrespondenceTab(BaseTab):
         except Exception as e:
             messagebox.showerror("Ошибка", str(e))
 
+    # ==================================================================
+    # Привязка: ЗАКАЗЫ + ЗАКУПКИ РОССИЯ (счета поставщиков)
+    # ==================================================================
     def link_order_dialog(self):
         mid = self._sel_id()
         if not mid:
             messagebox.showwarning("Внимание", "Выберите письмо!")
             return
-        batches = [b for b in self.db_manager.get_order_batches()
-                   if (b["project_name"] or "") == (self.app.current_project or "")]
-        if not batches:
-            messagebox.showinfo("Заказы", "В проекте нет заказов.")
+        proj = self.app.current_project or ""
+        pid = self._pid()
+        mapping = {"— снять привязку —": ("none", 0, "")}
+
+        try:
+            for b in self.db_manager.get_order_batches():
+                if (b["project_name"] or "") == proj:
+                    inv = b["invoice_number"] or ""
+                    lbl = (f'Заказ №{b["order_batch_id"]} · {b["supplier"] or "—"} · '
+                           f'{inv or b["order_date"] or ""}').strip(" ·")
+                    mapping[lbl] = ("order", b["order_batch_id"], inv)
+        except Exception:
+            pass
+        try:
+            if pid:
+                for sp in self.db_manager.get_purchase_specifications(pid):
+                    lbl = (f'Счёт #{sp["id"]} · {sp["supplier"] or "—"} · '
+                           f'{sp["name"] or ""}').strip(" ·")
+                    mapping[lbl] = ("spec", sp["id"], sp["name"] or "")
+        except Exception:
+            pass
+
+        if len(mapping) == 1:
+            messagebox.showinfo("Привязка", "В проекте нет ни заказов, ни счетов.")
             return
+
         win = tk.Toplevel(self.root)
-        win.title("Привязать письмо к заказу")
-        win.geometry("560x160")
+        win.title("Привязать письмо к заказу или счёту")
+        win.geometry("680x190")
         win.transient(self.root)
-        ttk.Label(win, text="Заказ:").pack(padx=10, pady=(12, 4), anchor="w")
-        mapping = {}
-        for b in batches:
-            lbl = (f'№{b["order_batch_id"]} · {b["supplier"] or "—"} · '
-                   f'{b["invoice_number"] or "без инвойса"} · {b["order_date"] or ""}')
-            mapping[lbl] = b["order_batch_id"]
-        combo = ttk.Combobox(win, values=list(mapping.keys()), width=64, state="readonly")
+        ttk.Label(win, text="Заказ (Заказы) или счёт (ЗАКУПКИ РОССИЯ):").pack(
+            padx=10, pady=(12, 4), anchor="w")
+        combo = ttk.Combobox(win, values=list(mapping.keys()), width=78, state="readonly")
         combo.pack(padx=10)
-        combo.current(0)
+
+        m = self.mail_db.get_message(mid)
+        cur = ("order", m.get("order_batch_id") or 0, "") if m.get("order_batch_id") else (
+            ("spec", m.get("spec_id") or 0, "") if m.get("spec_id") else ("none", 0, ""))
+        combo.set(next((k for k, v in mapping.items() if v[0] == cur[0] and v[1] == cur[1]),
+                       "— снять привязку —"))
 
         def do():
-            b = mapping.get(combo.get())
-            if b:
-                inv = next((x["invoice_number"] or "" for x in batches
-                            if x["order_batch_id"] == b), "")
-                self.mail_db.link_order(mid, b, inv)
-                self.app.log_action(f"Переписка: письмо привязано к заказу №{b}")
+            kind, oid, inv = mapping.get(combo.get(), ("none", 0, ""))
+            if kind == "order":
+                self.mail_db.link_order(mid, oid, inv)
+                self.mail_db.set_field(mid, "spec_id", 0)
+                self.app.log_action(f"Переписка: письмо привязано к заказу №{oid}")
+            elif kind == "spec":
+                self.mail_db.set_field(mid, "order_batch_id", 0)
+                self.mail_db.set_field(mid, "spec_id", oid)
+                self.mail_db.set_field(mid, "invoice_number", inv)
+                self.app.log_action(f"Переписка: письмо привязано к счёту #{oid}")
+            else:
+                self.mail_db.set_field(mid, "order_batch_id", 0)
+                self.mail_db.set_field(mid, "spec_id", 0)
+                self.mail_db.set_field(mid, "invoice_number", "")
+                self.app.log_action("Переписка: привязка письма снята")
             win.destroy()
             self.load_messages()
+            self._reselect(mid)
+
         bf = ttk.Frame(win)
-        bf.pack(pady=10)
+        bf.pack(pady=12)
         ttk.Button(bf, text="Привязать", command=do).pack(side=tk.LEFT, padx=5)
         ttk.Button(bf, text="Отмена", command=win.destroy).pack(side=tk.LEFT, padx=5)
+        win.bind("<Escape>", lambda e: win.destroy())
         win.grab_set()
 
     def _linked_batch(self):
@@ -474,7 +717,10 @@ class CorrespondenceTab(BaseTab):
             return None, None
         m = self.mail_db.get_message(mid)
         if not m.get("order_batch_id"):
-            messagebox.showwarning("Внимание", "Письмо не привязано к заказу.\nНажмите «В заказ…».")
+            messagebox.showwarning("Внимание",
+                                   "Письмо не привязано к ЗАКАЗУ.\n"
+                                   "Для действий с ETA/треком/КП нужна связь с заказом\n"
+                                   "(кнопка «В заказ/счёт…» или двойной клик по колонке 🔗).")
             return None, None
         return mid, m["order_batch_id"]
 
@@ -552,7 +798,6 @@ class CorrespondenceTab(BaseTab):
             messagebox.showerror("Ошибка", str(e))
 
     def att_to_order(self):
-        """Вложение (КП/прайс) → существующий импортёр сопоставления с позициями заказа."""
         a = self._selected_att()
         if not a:
             return
@@ -602,7 +847,6 @@ class CorrespondenceTab(BaseTab):
         MailSettingsDialog(self.root, self.mail_db, self._types())
 
     def open_analytics(self):
-        """Аналитика: надёжность поставщиков, инвойсы без заказа, заказы без писем, цены."""
         if self.mail_db is None:
             return
         try:
@@ -610,8 +854,7 @@ class CorrespondenceTab(BaseTab):
         except ImportError as e:
             messagebox.showerror("Ошибка", f"Модуль аналитики недоступен:\n{e}")
             return
-        MailAnalyticsDialog(self.root, self.mail_db, self.db_manager,
-                            self.app.current_project)
+        MailAnalyticsDialog(self.root, self.mail_db, self.db_manager, self.app.current_project)
 
     def open_rules(self):
         if self.mail_db is None:
