@@ -44,7 +44,6 @@ class OrderDialog(tk.Toplevel):
     def __init__(self, parent, db_manager, batch_id=None,
                  russian_holidays=None, project_name=None):
         super().__init__(parent)
-        # self.parent нужен для записи в журнал приложения
         self.parent = parent
         if not hasattr(self.parent, "log_action"):
             _app = getattr(parent, "app", None)
@@ -76,7 +75,6 @@ class OrderDialog(tk.Toplevel):
 
         self.create_ui()
 
-        # batch_id — параметр __init__ (в create_ui его нет!)
         if batch_id:
             self.current_batch_id = batch_id
             self.load_items(batch_id)
@@ -91,7 +89,6 @@ class OrderDialog(tk.Toplevel):
     # Интерфейс
     # ==================================================================
     def create_ui(self):
-        # --- Верхний ряд фильтров ---
         ff = ttk.Frame(self)
         ff.pack(fill="x", padx=8, pady=6)
         ttk.Label(ff, text="Заказы", font=("Arial", 10, "bold")).pack(side=tk.LEFT, padx=(0, 10))
@@ -134,7 +131,6 @@ class OrderDialog(tk.Toplevel):
         ttk.Button(ff, text="Экспорт в Excel", command=self.open_export_dialog).pack(side=tk.RIGHT, padx=4)
 
         # --- Таблица заказов: 20 колонок ---
-        # #15 Получено, #16 Частично получено, #19 Запрос цены, #20 Статус
         bf = ttk.LabelFrame(self, text="Заказы  ·  двойной клик по ячейке — правка, Enter — сохранить, "
                                        "Esc — отмена; галочки переключаются одиночным кликом", padding=4)
         bf.pack(fill="both", expand=False, padx=8, pady=4)
@@ -173,7 +169,7 @@ class OrderDialog(tk.Toplevel):
         self.tree_batches.bind("<Button-1>", self.on_batch_click)
         self.tree_batches.bind("<Double-1>", self.on_batch_double_click)
 
-        # --- Заголовок заказа (автосохранение при выходе из поля) ---
+        # --- Заголовок заказа ---
         hf = ttk.LabelFrame(self, text="Заголовок заказа  ·  значения сохраняются автоматически "
                                        "при выходе из поля", padding=8)
         hf.pack(fill="x", padx=8, pady=4)
@@ -248,12 +244,13 @@ class OrderDialog(tk.Toplevel):
         ttk.Button(af, text="База статусов артикула", command=self.open_item_statuses).pack(side=tk.LEFT, padx=4)
         ttk.Button(af, text="Заказ в файл АНГ", command=self.export_order_to_excel).pack(side=tk.RIGHT, padx=4)
 
-        # --- Позиции заказа: 12 колонок ---
+        # --- Позиции заказа: 13 колонок (последняя «Сумма» — расчётная) ---
         pf = ttk.LabelFrame(self, text="Позиции заказа  ·  двойной клик по ячейке — правка (список раскрывается сразу), "
                                        "Enter — сохранить, Tab — дальше, Esc — отмена", padding=6)
         pf.pack(fill="both", expand=True, padx=8, pady=4)
         cols_i = ("id", "article", "name", "quantity", "qty_received", "rest",
-                  "delivery_term", "delivery_unit", "price", "currency", "note", "item_status")
+                  "delivery_term", "delivery_unit", "price", "currency", "note", "item_status",
+                  "amount")
         self.tree_items = ttk.Treeview(pf, columns=cols_i, show="headings", height=10,
                                        selectmode="extended")
         heads_i = {"id": ("ID", 55), "article": ("Артикул", 150), "name": ("Наименование", 250),
@@ -261,13 +258,14 @@ class OrderDialog(tk.Toplevel):
                    "rest": ("Остаток", 75),
                    "delivery_term": ("Срок поставки", 85), "delivery_unit": ("Единица", 90),
                    "price": ("Цена", 85), "currency": ("Валюта", 60),
-                   "note": ("Примечание", 180), "item_status": ("Статус артикула", 125)}
+                   "note": ("Примечание", 180), "item_status": ("Статус артикула", 125),
+                   "amount": ("Сумма", 110)}
         for c in cols_i:
             t, w = heads_i[c]
             self.tree_items.heading(c, text=t)
             self.tree_items.column(c, width=w, anchor="center" if c in
                                    ("id", "quantity", "qty_received", "rest", "delivery_term",
-                                    "price", "currency") else "w")
+                                    "price", "currency", "amount") else "w")
         si = ttk.Scrollbar(pf, orient=tk.VERTICAL, command=self.tree_items.yview)
         hi = ttk.Scrollbar(pf, orient=tk.HORIZONTAL, command=self.tree_items.xview)
         self.tree_items.configure(yscroll=si.set, xscroll=hi.set)
@@ -278,6 +276,13 @@ class OrderDialog(tk.Toplevel):
         self.tree_items.tag_configure('full', background='#d9ead3')
         self.tree_items.bind("<<TreeviewSelect>>", self.on_select_item)
         self.tree_items.bind("<Double-1>", self.on_items_double_click)
+
+        # --- ИТОГ ЗАКАЗА ---
+        totf = ttk.Frame(self)
+        totf.pack(fill="x", padx=10)
+        self.lbl_order_total = ttk.Label(totf, text="", font=("Arial", 10, "bold"),
+                                         foreground="#0a58ca")
+        self.lbl_order_total.pack(side=tk.LEFT, padx=4)
 
         # --- Форма позиции ---
         itf = ttk.LabelFrame(self, text="Позиция", padding=6)
@@ -548,9 +553,8 @@ class OrderDialog(tk.Toplevel):
         self.combo_batch_kd['values'] = [r[0] for r in c.fetchall()]
 
     # ==================================================================
-    # АВТОСОХРАНЕНИЕ заголовка заказа (по покиданию поля)
+    # АВТОСОХРАНЕНИЕ заголовка заказа
     # ==================================================================
-    # атрибут виджета -> (колонка orders, индекс в tree_batches, тип)
     _HEADER_FIELDS = {
         "entry_batch_date":         ("order_date",          4,  "date"),
         "entry_batch_project":      ("project_name",        5,  "text"),
@@ -586,7 +590,6 @@ class OrderDialog(tk.Toplevel):
             return ""
 
     def _snapshot_header(self):
-        """Запоминает значения формы как «уже сохранённые»."""
         self._header_snapshot = {a: self._header_value(a) for a in self._HEADER_FIELDS}
 
     def _header_focus_out(self, attr):
@@ -604,7 +607,6 @@ class OrderDialog(tk.Toplevel):
             w = getattr(self, attr, None)
             if w is None:
                 return
-            # фокус ушёл в календарь/список этого же поля — ещё не «покинул»
             try:
                 f = self.focus_get()
                 if f is w:
@@ -625,7 +627,7 @@ class OrderDialog(tk.Toplevel):
         col, tree_idx, kind = spec
         raw = self._header_value(attr)
         if raw == self._header_snapshot.get(attr, ""):
-            return "break"                      # ничего не изменилось
+            return "break"
 
         value = raw
         if kind == "int":
@@ -673,7 +675,6 @@ class OrderDialog(tk.Toplevel):
         return "break"
 
     def _update_batch_cell(self, batch_id, idx, value):
-        """Обновляет ячейку строки без перезагрузки таблицы (фокус не теряется)."""
         for iid in self.tree_batches.get_children():
             vals = list(self.tree_batches.item(iid)["values"])
             if self._batch_of(vals[0]) == batch_id:
@@ -696,7 +697,6 @@ class OrderDialog(tk.Toplevel):
             print(f"[order_dialog] partial_received write: {e}")
 
     def _sync_partial_flag(self, batch_id):
-        """Автогалочка: получено > 0, но меньше заказанного."""
         try:
             rows = self._items_rows(batch_id)
         except Exception:
@@ -856,20 +856,21 @@ class OrderDialog(tk.Toplevel):
         self.lbl_status_hint.config(text=f"«{status}» присвоен {len(sel)} позициям")
 
     # ==================================================================
-    # ИНЛАЙН-РЕДАКТИРОВАНИЕ (обе таблицы)
+    # ИНЛАЙН-РЕДАКТИРОВАНИЕ
     # ==================================================================
     _ITEM_EDIT_COLS = {
         1: ("article", "text"),
         2: ("name", "text"),
         3: ("quantity", "int"),
         4: ("qty_received", "float"),
-        # 5 = Остаток (вычисляемый)
+        # 5 = Остаток (расчётный)
         6: ("delivery_term", "int"),
         7: ("delivery_unit", "unit"),
         8: ("price", "text"),
         9: ("currency", "currency"),
         10: ("note", "text"),
         11: ("item_status", "status"),
+        # 12 = Сумма (расчётная)
     }
     _BATCH_EDIT_COLS = {
         1: ("manufacturer", "manufacturer"),
@@ -885,7 +886,6 @@ class OrderDialog(tk.Toplevel):
         11: ("invoice_number", "text"),
         12: ("supplier", "supplier"),
         13: ("delivery_number", "text"),
-        # 14, 15, 18 — галочки (одиночный клик)
         16: ("receipt_date", "date"),
         17: ("write_off_date", "date"),
         19: ("status", "order_status"),
@@ -904,6 +904,10 @@ class OrderDialog(tk.Toplevel):
             return "break"
         if idx == 5:
             messagebox.showinfo("Остаток", "Остаток = Кол-во − Получено и считается автоматически.",
+                                parent=self)
+            return "break"
+        if idx == 12:
+            messagebox.showinfo("Сумма", "Сумма = Кол-во × Цена и считается автоматически.",
                                 parent=self)
             return "break"
         self._inline_begin(tree, "items", row, col, idx, self._ITEM_EDIT_COLS)
@@ -1004,7 +1008,6 @@ class OrderDialog(tk.Toplevel):
             ed.focus_set()
             ed.bind("<<ComboboxSelected>>", lambda e: self._inline_commit())
             widget = ed
-            # список раскрывается СРАЗУ, без второго двойного клика
             self.after(30, lambda w=ed: self._post_combobox(w))
         else:
             ed = ttk.Entry(tree)
@@ -1037,7 +1040,6 @@ class OrderDialog(tk.Toplevel):
             pass
 
     def _combobox_busy(self, ed):
-        """Список открыт или фокус внутри него — редактор закрывать нельзя."""
         try:
             pop = ed.tk.call("ttk::combobox::PopdownWindow", ed)
         except Exception:
@@ -1065,7 +1067,7 @@ class OrderDialog(tk.Toplevel):
             if not cur or cur["entry"] is not ed:
                 return
             if cur.get("combo") and self._combobox_busy(ed):
-                return          # пользователь выбирает из списка — ждём
+                return
             try:
                 if self.focus_get() is ed:
                     return
@@ -1157,10 +1159,14 @@ class OrderDialog(tk.Toplevel):
         else:
             vals = list(self.tree_items.item(row)['values'])
             vals[idx] = value
+            while len(vals) < 13:
+                vals.append("")
+            vals[12] = f"{_f(vals[3]) * _f(vals[8]):,.2f}".replace(",", " ")
             self.tree_items.item(row, values=vals)
             self.current_item_id = item_id
             self.on_select_item()
             self._paint_item_row(row)
+            self._update_order_total()
 
     def _commit_batch(self, row, field, value):
         batch_id = self._batch_of(self.tree_batches.item(row)['values'][0])
@@ -1260,7 +1266,7 @@ class OrderDialog(tk.Toplevel):
             pass
 
     # ==================================================================
-    # Статус заказа — таблица обновляется СРАЗУ
+    # Статус заказа
     # ==================================================================
     def edit_status(self):
         if self.current_batch_id is None:
@@ -1461,7 +1467,6 @@ class OrderDialog(tk.Toplevel):
             c.execute(base_query + sql_tail, params)
             rows = c.fetchall()
         except Exception:
-            # колонки partial_received ещё нет — читаем без неё
             q = base_query.replace(partial_sub, "0 partial")
             tail = sql_tail.replace(" IFNULL(partial_received,0) = 1", " 1=0")
             c.execute(q + tail, params)
@@ -1513,7 +1518,6 @@ class OrderDialog(tk.Toplevel):
         self.clear_items()
 
     def on_batch_click(self, event):
-        """Одиночный клик по галочкам: #15 Получено, #16 Частично, #19 Запрос цены."""
         tree = self.tree_batches
         try:
             if tree.identify_region(event.x, event.y) != "cell":
@@ -1571,6 +1575,8 @@ class OrderDialog(tk.Toplevel):
         for item in self.tree_items.get_children():
             self.tree_items.delete(item)
         self.clear_item_form()
+        if getattr(self, "lbl_order_total", None) is not None:
+            self.lbl_order_total.config(text="")
 
     def clear_item_form(self):
         for e in (self.entry_item_article, self.entry_item_name, self.entry_item_quantity,
@@ -1587,7 +1593,6 @@ class OrderDialog(tk.Toplevel):
             pass
 
     def _items_rows(self, batch_id):
-        """Позиции заказа; qty_received добираем запросом, если БД-метод его не отдаёт."""
         rows = self.db_manager.get_order_items(batch_id)
         if rows and 'qty_received' not in rows[0]:
             q = {r['id']: r['q'] for r in self.db_manager.conn.execute(
@@ -1595,6 +1600,48 @@ class OrderDialog(tk.Toplevel):
             for r in rows:
                 r['qty_received'] = q.get(r['id'], 0)
         return rows
+
+    # ==================================================================
+    # ИТОГ ЗАКАЗА: Σ(кол-во × цена)
+    # ==================================================================
+    def _update_order_total(self):
+        """Разбивка по валютам + общая сумма заказа в рублях по курсам."""
+        if getattr(self, "lbl_order_total", None) is None:
+            return
+        if self.current_batch_id is None:
+            self.lbl_order_total.config(text="")
+            return
+        try:
+            rows = self._items_rows(self.current_batch_id)
+        except Exception:
+            self.lbl_order_total.config(text="")
+            return
+        per = {}
+        for r in rows:
+            cur = (r.get("currency") or "").strip() or "—"
+            per[cur] = per.get(cur, 0.0) + _f(r.get("quantity")) * _f(r.get("price"))
+        parts, rub = [], 0.0
+        for cur, val in sorted(per.items()):
+            if not val:
+                continue
+            parts.append(f"{cur} " + f"{val:,.2f}".replace(",", " "))
+            try:
+                rub += val * self.db_manager.get_rate(cur)
+            except Exception:
+                rub += val
+        txt = f"Позиций: {len(rows)}"
+        if parts:
+            txt += "   ·   " + "   ·   ".join(parts)
+            txt += "   ·   ИТОГО в ₽: " + f"{rub:,.2f}".replace(",", " ")
+            if hasattr(self.db_manager, "has_rates") and not self.db_manager.has_rates():
+                txt += "  ⚠ курсы не загружены"
+                self.lbl_order_total.config(foreground="#b02a37")
+            else:
+                self.lbl_order_total.config(foreground="#0a58ca")
+        else:
+            txt += "   ·   суммы не заполнены"
+            self.lbl_order_total.config(foreground="gray")
+        self.lbl_order_total.config(text=txt)
 
     def load_items(self, batch_id):
         self._refresh_item_statuses()
@@ -1610,12 +1657,15 @@ class OrderDialog(tk.Toplevel):
         for r in rows:
             q = _f(r.get('quantity'), 0)
             rec = _f(r.get('qty_received'), 0)
+            amount = q * _f(r.get('price'))
             iid = self.tree_items.insert("", tk.END, values=(
                 r['id'], r['article'] or "", r['name'] or "", r['quantity'] or 0,
                 rec, f"{q - rec:g}", r['delivery_term'] or "", r['delivery_unit'] or "",
                 r['price'] or "", r['currency'] or "", r['note'] or "",
-                r.get('item_status', '')))
+                r.get('item_status', ''),
+                f"{amount:,.2f}".replace(",", " ")))
             self._paint_item_row(iid)
+        self._update_order_total()
         if not rows:
             print(f"[order_dialog] Заказ {batch_id}: позиций в БД не найдено")
 
