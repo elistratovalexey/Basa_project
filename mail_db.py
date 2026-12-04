@@ -63,6 +63,150 @@ def _paths():
 
 class MailDatabase:
     # ================= Адресная книга =================
+    # ================= База отправителей (SMTP) =================
+    def _ensure_sender_accounts(self):
+        self.conn.execute("""CREATE TABLE IF NOT EXISTS sender_accounts (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            title TEXT DEFAULT '',
+            last_name TEXT DEFAULT '',
+            first_name TEXT DEFAULT '',
+            email TEXT UNIQUE NOT NULL,
+            smtp_host TEXT DEFAULT 'smtp.mail.ru',
+            smtp_port INTEGER DEFAULT 465,
+            smtp_ssl INTEGER DEFAULT 1,
+            login TEXT DEFAULT '',
+            password TEXT DEFAULT '',
+            local_only INTEGER DEFAULT 0,
+            is_default INTEGER DEFAULT 0,
+            note TEXT DEFAULT '')""")
+        self.conn.commit()
+
+    def _local_smtp_passwords(self):
+        try:
+            with open(self.local_cfg_path, "r", encoding="utf-8") as f:
+                return (json.load(f) or {}).get("smtp_passwords", {})
+        except Exception:
+            return {}
+
+    def _save_local_smtp_password(self, email, pwd):
+        loc = {}
+        try:
+            with open(self.local_cfg_path, "r", encoding="utf-8") as f:
+                loc = json.load(f) or {}
+        except Exception:
+            pass
+        box = loc.setdefault("smtp_passwords", {})
+        box[(email or "").strip().lower()] = pwd or ""
+        os.makedirs(os.path.dirname(self.local_cfg_path), exist_ok=True)
+        with open(self.local_cfg_path, "w", encoding="utf-8") as f:
+            json.dump(loc, f, ensure_ascii=False, indent=2)
+        try:
+            os.chmod(self.local_cfg_path, 0o600)
+        except OSError:
+            pass
+
+    def get_sender_accounts(self):
+        self._ensure_sender_accounts()
+        return self.conn.execute(
+            "SELECT * FROM sender_accounts ORDER BY is_default DESC, title, email").fetchall()
+
+    def get_sender_password(self, email):
+        """Пароль: сначала локальный (если local_only), затем из БД."""
+        email = (email or "").strip().lower()
+        loc = self._local_smtp_passwords().get(email)
+        if loc:
+            return loc
+        row = self.conn.execute("SELECT password FROM sender_accounts WHERE email=?",
+                                (email,)).fetchone()
+        return (row["password"] if row else "") or ""
+
+    def add_sender_account(self, d):
+        email = (d.get("email") or "").strip().lower()
+        if not email or "@" not in email:
+            return False, "Пустой или некорректный e-mail"
+        self._ensure_sender_accounts()
+        pwd = d.get("password") or ""
+        local_only = 1 if d.get("local_only") else 0
+        try:
+            cur = self.conn.execute("""INSERT INTO sender_accounts
+                (title, last_name, first_name, email, smtp_host, smtp_port, smtp_ssl,
+                 login, password, local_only, is_default, note)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+                ((d.get("title") or "").strip(), (d.get("last_name") or "").strip(),
+                 (d.get("first_name") or "").strip(), email,
+                 (d.get("smtp_host") or "smtp.mail.ru").strip(),
+                 int(d.get("smtp_port") or 465), 1 if d.get("smtp_ssl", 1) else 0,
+                 (d.get("login") or "").strip(),
+                 "" if local_only else pwd, local_only,
+                 1 if d.get("is_default") else 0, (d.get("note") or "").strip()))
+            aid = cur.lastrowid
+            if local_only and pwd:
+                self._save_local_smtp_password(email, pwd)
+            n = self.conn.execute("SELECT COUNT(*) c FROM sender_accounts").fetchone()["c"]
+            if n == 1 or d.get("is_default"):
+                self.set_default_sender(aid)
+            self.conn.commit()
+            return True, ""
+        except sqlite3.IntegrityError:
+            return False, "Такой e-mail уже есть в базе отправителей"
+
+    def update_sender_account(self, aid, d):
+        email = (d.get("email") or "").strip().lower()
+        if not email or "@" not in email:
+            return False, "Пустой или некорректный e-mail"
+        pwd = d.get("password") or ""
+        local_only = 1 if d.get("local_only") else 0
+        try:
+            self.conn.execute("""UPDATE sender_accounts SET
+                title=?, last_name=?, first_name=?, email=?, smtp_host=?, smtp_port=?,
+                smtp_ssl=?, login=?, password=?, local_only=?, note=? WHERE id=?""",
+                ((d.get("title") or "").strip(), (d.get("last_name") or "").strip(),
+                 (d.get("first_name") or "").strip(), email,
+                 (d.get("smtp_host") or "smtp.mail.ru").strip(),
+                 int(d.get("smtp_port") or 465), 1 if d.get("smtp_ssl", 1) else 0,
+                 (d.get("login") or "").strip(),
+                 "" if local_only else pwd, local_only,
+                 (d.get("note") or "").strip(), aid))
+            if local_only and pwd:
+                self._save_local_smtp_password(email, pwd)
+            if d.get("is_default"):
+                self.set_default_sender(aid)
+            self.conn.commit()
+            return True, ""
+        except sqlite3.IntegrityError:
+            return False, "E-mail занят другой записью"
+
+    def delete_sender_account(self, aid):
+        self.conn.execute("DELETE FROM sender_accounts WHERE id=?", (aid,))
+        self.conn.commit()
+
+    def set_default_sender(self, aid):
+        self._ensure_sender_accounts()
+        with self.conn:
+            self.conn.execute("UPDATE sender_accounts SET is_default=0")
+            self.conn.execute("UPDATE sender_accounts SET is_default=1 WHERE id=?", (aid,))
+
+    def get_default_sender(self):
+        self._ensure_sender_accounts()
+        row = self.conn.execute(
+            "SELECT * FROM sender_accounts WHERE is_default=1 LIMIT 1").fetchone()
+        if row is None:
+            row = self.conn.execute("SELECT * FROM sender_accounts ORDER BY id LIMIT 1").fetchone()
+        if row is None:
+            return None
+        d = dict(row)
+        d["password"] = self.get_sender_password(d["email"])
+        return d
+
+    def get_sender_by_email(self, email):
+        self._ensure_sender_accounts()
+        row = self.conn.execute("SELECT * FROM sender_accounts WHERE email=?",
+                                ((email or "").strip().lower(),)).fetchone()
+        if row is None:
+            return None
+        d = dict(row)
+        d["password"] = self.get_sender_password(d["email"])
+        return d
     def _ensure_address_book(self):
         self.conn.execute("""CREATE TABLE IF NOT EXISTS address_book (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -132,6 +276,7 @@ class MailDatabase:
         self.device = uuid.uuid4().hex[:8]
         self.fts = False
         self._create()
+        self._ensure_sender_accounts()
         self._ensure_address_book()
 
     # ==================================================================

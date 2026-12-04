@@ -110,6 +110,54 @@ def remember_addresses(emails, app=None):
     return added
 
 
+
+# ======================================================================
+def sender_display(row):
+    name = f'{row.get("last_name") or ""} {row.get("first_name") or ""}'.strip()
+    title = (row.get("title") or "").strip()
+    label = name or title or row["email"]
+    if title and name:
+        label = f"{name} ({title})"
+    return f'{label} <{row["email"]}>'
+
+
+def sender_values(app=None):
+    try:
+        mdb = _mdb(app)
+        if not hasattr(mdb, "get_sender_accounts"):
+            return []
+        return [sender_display(dict(r)) for r in mdb.get_sender_accounts()]
+    except Exception:
+        return []
+
+
+def resolve_sender(text, app=None):
+    """Из строки «Имя <email>» достаёт аккаунт отправителя."""
+    emails = extract_emails(text)
+    mdb = _mdb(app)
+    if emails and hasattr(mdb, "get_sender_by_email"):
+        acc = mdb.get_sender_by_email(emails[0])
+        if acc:
+            return acc
+    if hasattr(mdb, "get_default_sender"):
+        acc = mdb.get_default_sender()
+        if acc:
+            return acc
+    return None
+
+
+def default_sender_display(app=None):
+    try:
+        mdb = _mdb(app)
+        if hasattr(mdb, "get_default_sender"):
+            acc = mdb.get_default_sender()
+            if acc:
+                return sender_display(acc)
+    except Exception:
+        pass
+    vals = sender_values(app)
+    return vals[0] if vals else ""
+
 def _sender_cfg(app=None):
     mdb = _mdb(app)
     st = mdb.get_settings()
@@ -120,26 +168,42 @@ def _sender_cfg(app=None):
     return st
 
 
-def send_mail(to_addrs, subject, body, app=None, log=print):
+def send_mail(to_addrs, subject, body, app=None, log=print, sender=None):
     to_list = extract_emails(to_addrs if isinstance(to_addrs, str) else ", ".join(to_addrs))
     if not to_list:
         raise MailSendError("Не указан адрес получателя.\n"
                             "Выберите из «Адресной книги» или введите e-mail.")
-    st = _sender_cfg(app)
-    user = st["email"].strip()
-    pwd = st["password"]
+    acc = sender if isinstance(sender, dict) else resolve_sender(sender, app)
+    if acc:
+        user = (acc.get("login") or acc["email"]).strip()
+        pwd = acc.get("password") or ""
+        from_email = acc["email"]
+        disp = f'{acc.get("last_name") or ""} {acc.get("first_name") or ""}'.strip()
+        host = acc.get("smtp_host") or "smtp.mail.ru"
+        port = int(acc.get("smtp_port") or 465)
+        use_ssl = bool(acc.get("smtp_ssl", 1))
+        if not pwd:
+            raise MailSendError(f"Для отправителя {from_email} не задан пароль приложения.\n"
+                                "Откройте «База отправителей» и заполните его.")
+    else:
+        st = _sender_cfg(app)
+        user = st["email"].strip()
+        pwd = st["password"]
+        from_email = st["email"].strip()
+        disp = ""
+        host = st.get("smtp_host") or "smtp.mail.ru"
+        port = int(st.get("smtp_port") or 465)
+        use_ssl = True
 
     msg = EmailMessage()
-    msg["From"] = user
+    msg["From"] = formataddr((disp, from_email)) if disp else from_email
     msg["To"] = ", ".join(to_list)
     msg["Subject"] = subject
     msg["Date"] = formatdate(localtime=True)
     msg.set_content(body)
 
-    host = st.get("smtp_host") or "smtp.mail.ru"
-    port = int(st.get("smtp_port") or 465)
     try:
-        if port == 587:
+        if port == 587 or not use_ssl:
             with smtplib.SMTP(host, port, timeout=60) as s:
                 s.starttls(context=ssl.create_default_context())
                 s.login(user, pwd)
@@ -243,14 +307,19 @@ class ReportMailDialog(tk.Toplevel):
 
         f = ttk.Frame(self, padding=10)
         f.pack(fill="x")
-        ttk.Label(f, text="Кому:").grid(row=0, column=0, sticky="w")
-        self.c_to = ttk.Combobox(f, width=58)
-        self.c_to.grid(row=0, column=1, sticky="ew", pady=3)
-        ttk.Button(f, text="Адресная книга", command=self.open_book).grid(
+        ttk.Label(f, text="От кого:").grid(row=0, column=0, sticky="w")
+        self.c_from = ttk.Combobox(f, width=58)
+        self.c_from.grid(row=0, column=1, sticky="ew", pady=3)
+        ttk.Button(f, text="База отправителей", command=self.open_senders).grid(
             row=0, column=2, sticky="w", padx=6)
-        ttk.Label(f, text="Тема:").grid(row=1, column=0, sticky="w")
+        ttk.Label(f, text="Кому:").grid(row=1, column=0, sticky="w")
+        self.c_to = ttk.Combobox(f, width=58)
+        self.c_to.grid(row=1, column=1, sticky="ew", pady=3)
+        ttk.Button(f, text="Адресная книга", command=self.open_book).grid(
+            row=1, column=2, sticky="w", padx=6)
+        ttk.Label(f, text="Тема:").grid(row=2, column=0, sticky="w")
         self.e_subj = ttk.Entry(f, width=70)
-        self.e_subj.grid(row=1, column=1, columnspan=2, sticky="ew", pady=3)
+        self.e_subj.grid(row=2, column=1, columnspan=2, sticky="ew", pady=3)
         self.e_subj.insert(0, subject)
         f.grid_columnconfigure(1, weight=1)
 
@@ -278,6 +347,7 @@ class ReportMailDialog(tk.Toplevel):
         self.lbl.pack(side=tk.LEFT, padx=12)
         self.bind("<Escape>", lambda e: self.destroy())
 
+        self.refresh_senders()
         self.refresh_book()
         if to_default:
             self.c_to.set(self._match_default(to_default))
@@ -299,6 +369,25 @@ class ReportMailDialog(tk.Toplevel):
         except Exception:
             pass
         return addr
+
+    def refresh_senders(self):
+        vals = sender_values(self.app)
+        cur = self.c_from.get()
+        self.c_from["values"] = vals
+        if cur and cur in vals:
+            self.c_from.set(cur)
+        else:
+            self.c_from.set(default_sender_display(self.app))
+
+    def open_senders(self):
+        try:
+            from dialogs.sender_accounts_dialog import SenderAccountsDialog
+        except ImportError as e:
+            messagebox.showerror("База отправителей", f"Модуль недоступен:\n{e}", parent=self)
+            return
+        dlg = SenderAccountsDialog(self, _mdb(self.app), on_changed=self.refresh_senders)
+        self.wait_window(dlg)
+        self.refresh_senders()
 
     def refresh_book(self):
         vals = book_values(self.app)
@@ -336,10 +425,17 @@ class ReportMailDialog(tk.Toplevel):
         self.btn.config(state="disabled")
         self.lbl.config(foreground="#0066cc", text="Отправка…")
         set_report_email(emails[0])
+        try:
+            acc = resolve_sender(self.c_from.get(), self.app)
+            if acc:
+                _mdb(self.app).set_default_sender(acc["id"])
+        except Exception:
+            pass
 
         def work():
             try:
-                send_mail(raw, subj, body, app=self.app, log=print)
+                acc = resolve_sender(self.c_from.get(), self.app)
+                send_mail(raw, subj, body, app=self.app, log=print, sender=acc)
                 added = remember_addresses(emails, app=self.app)
                 self.after(0, lambda: self._done(added))
             except Exception as e:
