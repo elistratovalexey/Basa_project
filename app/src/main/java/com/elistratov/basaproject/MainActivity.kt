@@ -97,7 +97,9 @@ class MainActivity : AppCompatActivity() {
             "План-Факт" to "plan_fact",
             "Бюджет" to "budget",
             "История цен" to "price_history",
-            "Переписка" to "correspondence"
+            "Переписка" to "correspondence",
+            "Номенклатура" to "nomenclature",
+            "Справочники" to "directories"
         )
         binding.tabLayout.tabMode = TabLayout.MODE_SCROLLABLE
         binding.viewPager.adapter = object : androidx.viewpager2.adapter.FragmentStateAdapter(this) {

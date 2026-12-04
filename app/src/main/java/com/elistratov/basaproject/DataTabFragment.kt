@@ -111,17 +111,19 @@ class DataTabFragment : Fragment() {
         prefs.unregisterOnSharedPreferenceChangeListener(syncListener)
         super.onPause()
     }
-
     private fun refresh() {
         val proj = spinner.selectedItem?.toString()?.takeIf { it != ALL }
         val q = search.text.toString()
         records = when {
             tab == "correspondence" -> MailHelper.records(requireContext(), proj, q)
+            tab == "nomenclature" -> DirsHelper.nomenclature(requireContext(), q)
+            tab == "directories" -> DirsHelper.directories(requireContext(), q)
             !db.isDatabaseReady() -> listOf(DatabaseHelper.TabRecord("База не загружена", "Нажмите ⚙️, настройте облако Mail.ru и нажмите «Синхронизировать» на главном экране."))
             tab == "plan_fact" -> {
-                val base = db.tabData(tab, proj, q)
-                val wn = MailHelper.workNames(requireContext())
-                if (wn != null) listOf(wn) + base else base
+                val extra = mutableListOf<DatabaseHelper.TabRecord>()
+                MailHelper.workNames(requireContext())?.let { extra.add(it) }
+                extra.addAll(DirsHelper.planTree(requireContext(), proj, q))
+                extra + db.tabData(tab, proj, q)
             }
             else -> db.tabData(tab, proj, q)
         }

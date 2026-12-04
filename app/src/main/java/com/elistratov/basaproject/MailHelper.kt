@@ -27,12 +27,27 @@ object MailHelper {
 
     private fun pd(s: String?): Long {
         if (s.isNullOrBlank()) return 0L
-        return try {
-            SimpleDateFormat("yyyy-MM-dd", Locale.US).parse(s.trim().take(10))?.time ?: 0L
-        } catch (e: Exception) { 0L }
+        return try { SimpleDateFormat("yyyy-MM-dd", Locale.US).parse(s.trim().take(10))?.time ?: 0L } catch (e: Exception) { 0L }
     }
 
     private fun short(s: String, n: Int) = if (s.length > n) s.take(n) + "…" else s
+    private fun normInv(s: String) = s.uppercase().replace(Regex("[\\s\\-./]"), "")
+
+    private fun pq(context: Context, sql: String, args: Array<String> = emptyArray()): List<Map<String, String>> {
+        val out = mutableListOf<Map<String, String>>()
+        try {
+            val db = DatabaseHelper(context)
+            if (!db.isDatabaseReady()) return out
+            db.readableDatabase.rawQuery(sql, args).use { c ->
+                while (c.moveToNext()) {
+                    val m = HashMap<String, String>()
+                    for (i in 0 until c.columnCount) m[c.getColumnName(i)] = if (c.isNull(i)) "" else c.getString(i)
+                    out.add(m)
+                }
+            }
+        } catch (e: Exception) { }
+        return out
+    }
 
     fun records(context: Context, project: String?, search: String): List<DatabaseHelper.TabRecord> {
         val db = open(context) ?: return listOf(DatabaseHelper.TabRecord(
@@ -53,7 +68,7 @@ object MailHelper {
                     if (c.i("wait") > 0 || c.i("risk") > 0) 0xFFFFF2CCL else 0L))
             }
 
-            // Надёжность поставщиков (по домену отправителя)
+            // Надёжность поставщиков
             data class Agg(var n: Int = 0, var answered: Int = 0, var risk: Int = 0, var waiting: Int = 0, val hours: MutableList<Double> = mutableListOf())
             val byDomain = HashMap<String, Agg>()
             val threads = HashMap<String, MutableList<Pair<Long, String>>>()
@@ -68,24 +83,17 @@ object MailHelper {
                         a.n++
                         if (c.i("risk_flag") == 1) a.risk++
                         if (c.i("needs_reply") == 1 && c.s("replied_at").isEmpty()) a.waiting++
+                        val d0 = pd(c.s("date_iso"))
+                        if (d0 > 0) {
+                            val reply = threads[key]?.filter { it.second == "Исходящее" && it.first > d0 }?.minByOrNull { it.first }
+                            if (reply != null) { a.answered++; a.hours.add((reply.first - d0) / 3600000.0) }
+                        }
                     }
-                }
-            }
-            db.rawQuery("SELECT thread_id, project_id, sender_email, date_iso, direction FROM messages $where AND 1=1".replace("WHERE  AND", "WHERE").let { if (project != null) "SELECT thread_id, project_id, sender_email, date_iso, direction FROM messages WHERE project_name=? AND direction='Входящее'" else "SELECT thread_id, project_id, sender_email, date_iso, direction FROM messages WHERE direction='Входящее'" }, args).use { c ->
-                while (c.moveToNext()) {
-                    val d0 = pd(c.s("date_iso"))
-                    if (d0 == 0L) continue
-                    val key = "${c.i("project_id")}:${c.s("thread_id")}"
-                    val reply = threads[key]?.filter { it.second == "Исходящее" && it.first > d0 }?.minByOrNull { it.first }
-                    val em = c.s("sender_email")
-                    val dom = if (em.contains("@")) em.substringAfterLast("@") else em.ifEmpty { "—" }
-                    val a = byDomain.getOrPut(dom) { Agg() }
-                    if (reply != null) { a.answered++; a.hours.add((reply.first - d0) / 3600000.0) }
                 }
             }
             if (byDomain.isNotEmpty()) {
                 val sb = StringBuilder("Надёжность поставщиков (по домену почты):")
-                for ((dom, a) in byDomain.entries.sortedWith(compareByDescending { it.value.risk }).take(30)) {
+                for ((dom, a) in byDomain.entries.sortedByDescending { it.value.risk }.take(30)) {
                     val med = if (a.hours.isNotEmpty()) a.hours.sorted()[a.hours.size / 2] / 24.0 else null
                     sb.append("\n\n• $dom\n  писем ${a.n} · отвечено ${a.answered} · ждут ответа ${a.waiting} · ⚠ ${a.risk}")
                     if (med != null) sb.append("\n  ответ (медиана): ${"%.1f".format(med)} дн")
@@ -93,11 +101,67 @@ object MailHelper {
                 out.add(DatabaseHelper.TabRecord("📈 Надёжность поставщиков", sb.toString()))
             }
 
+            // Инвойсы без заказа
+            val known = HashSet<String>()
+            for (r in pq(context, "SELECT DISTINCT invoice_number FROM orders WHERE invoice_number!=''")) known.add(normInv(r["invoice_number"]!!))
+            for (r in pq(context, "SELECT DISTINCT invoice_number FROM purchase_payments WHERE invoice_number!=''")) known.add(normInv(r["invoice_number"]!!))
+            val seenInv = HashSet<String>()
+            val invWhere = if (project != null) "AND m.project_name=?" else ""
+            db.rawQuery("SELECT e.value inv, m.project_name, m.date_sent, m.sender, m.subject, m.order_batch_id " +
+                "FROM extracted e JOIN messages m ON m.id=e.msg_id WHERE e.kind='invoice' $invWhere ORDER BY m.date_iso DESC", args).use { c ->
+                while (c.moveToNext()) {
+                    if (c.i("order_batch_id") > 0) continue
+                    val inv = c.s("inv"); val key = "${c.s("project_name")}:${normInv(inv)}"
+                    if (!seenInv.add(key)) continue
+                    val state = if (normInv(inv) in known) "есть в заказах — привяжите" else "НЕ ЗАВЕДЁН"
+                    out.add(DatabaseHelper.TabRecord("🧾 $inv · ${c.s("project_name")} · $state",
+                        "Проект: ${c.s("project_name")}\nИнвойс: $inv\nСостояние: $state\nДата: ${c.s("date_sent")}\nОт: ${c.s("sender")}\nТема: ${c.s("subject")}",
+                        if (state == "НЕ ЗАВЕДЁН") 0xFFF4CCCCL else 0xFFFFF2CCL))
+                }
+            }
+
+            // Заказы без переписки (старше 7 дней)
+            val projIds = HashMap<String, String>()
+            for (r in pq(context, "SELECT id, name FROM projects")) projIds[r["name"]!!] = r["id"]!!
+            val now = System.currentTimeMillis()
+            for (b in pq(context, "SELECT order_batch_id, MAX(project_name) proj, MAX(supplier) sup, MAX(invoice_number) inv, MAX(order_date) od FROM orders GROUP BY order_batch_id")) {
+                val proj = b["proj"]!!
+                if (project != null && proj != project) continue
+                val pid = projIds[proj] ?: continue
+                val batch = b["order_batch_id"]!!
+                val cnt = db.rawQuery("SELECT COUNT(*) c FROM messages WHERE project_id=? AND order_batch_id=?", arrayOf(pid, batch))
+                    .use { if (it.moveToFirst()) it.getInt(0) else 0 }
+                if (cnt > 0) continue
+                val d0 = pd(b["od"])
+                val age = if (d0 > 0) ((now - d0) / 86400000L).toInt() else 0
+                if (age < 7) continue
+                out.add(DatabaseHelper.TabRecord("📭 Заказ №$batch · $proj · $age дн без писем",
+                    "Проект: $proj\nЗаказ №$batch\nПоставщик: ${b["sup"]}\nИнвойс: ${b["inv"]}\nДата заказа: ${b["od"]}\nДней без переписки: $age", 0xFFFFF2CCL))
+            }
+
+            // Цены из писем (однозначные)
+            db.rawQuery("SELECT DISTINCT m.id, m.project_name, m.order_batch_id, m.date_sent, m.sender FROM messages m " +
+                "JOIN extracted e ON e.msg_id=m.id WHERE e.kind='amount' AND m.order_batch_id>0 $invWhere", args).use { c ->
+                while (c.moveToNext()) {
+                    val mid = c.i("id"); val batch = c.i("order_batch_id")
+                    val amounts = mutableListOf<Pair<String, String>>()
+                    db.rawQuery("SELECT value, extra FROM extracted WHERE msg_id=? AND kind='amount'", arrayOf(mid.toString())).use { e ->
+                        while (e.moveToNext()) amounts.add(e.s("value") to e.s("extra"))
+                    }
+                    val items = pq(context, "SELECT article, name, quantity, currency FROM orders WHERE order_batch_id=?", arrayOf(batch.toString()))
+                    if (amounts.size == 1 && items.size == 1) {
+                        val it0 = items[0]
+                        out.add(DatabaseHelper.TabRecord("💰 ${it0["article"]} · ${amounts[0].first} ${amounts[0].second.ifEmpty { it0["currency"] ?: "" }}",
+                            "Проект: ${c.s("project_name")}\nЗаказ №$batch\nАртикул: ${it0["article"]}\nНаименование: ${it0["name"]}\nЦена из письма: ${amounts[0].first} ${amounts[0].second}\nДата: ${c.s("date_sent")}\nОт: ${c.s("sender")}\n\nВ Windows: «Аналитика переписки» → «Цены → в историю цен»"))
+                    }
+                }
+            }
+
             // Письма (последнее в треде)
             val tw = if (project != null) "WHERE m.project_name=?" else ""
             db.rawQuery("SELECT m.*, (SELECT COUNT(*) FROM messages x WHERE x.project_id=m.project_id AND x.thread_id=m.thread_id) AS thread_n " +
-                "FROM messages m $tw " +
-                (if (project != null) "AND" else "WHERE") + " m.id=(SELECT x.id FROM messages x WHERE x.project_id=m.project_id AND x.thread_id=m.thread_id ORDER BY x.date_iso DESC, x.id DESC LIMIT 1) " +
+                "FROM messages m $tw " + (if (project != null) "AND" else "WHERE") +
+                " m.id=(SELECT x.id FROM messages x WHERE x.project_id=m.project_id AND x.thread_id=m.thread_id ORDER BY x.date_iso DESC, x.id DESC LIMIT 1) " +
                 "ORDER BY m.date_iso DESC, m.id DESC LIMIT 300", args).use { c ->
                 while (c.moveToNext()) {
                     val mid = c.i("id")
@@ -129,10 +193,9 @@ object MailHelper {
                             det.append("\n📎 ${a.s("name")} (${a.i("size") / 1024} КБ)")
                         }
                     }
-                    val tn = c.i("thread_n")
-                    if (tn > 1) {
-                        det.append("\n\nЦепочка ($tn):")
-                        db.rawQuery("SELECT date_sent, date_iso, sender, subject, direction FROM messages WHERE project_id=? AND thread_id=? ORDER BY date_iso, id LIMIT 20",
+                    if (c.i("thread_n") > 1) {
+                        det.append("\n\nЦепочка (${c.i("thread_n")}):")
+                        db.rawQuery("SELECT date_sent, date_iso, sender, subject FROM messages WHERE project_id=? AND thread_id=? ORDER BY date_iso, id LIMIT 20",
                             arrayOf(c.s("project_id"), c.s("thread_id"))).use { t ->
                             while (t.moveToNext()) det.append("\n• ${t.s("date_sent").ifEmpty { t.s("date_iso") }} · ${short(t.s("sender"), 20)} · ${short(t.s("subject"), 40)}")
                         }
