@@ -74,7 +74,6 @@ class DatabaseManager:
         self.conn = sqlite3.connect(db_path, timeout=15)
         self.conn.row_factory = sqlite3.Row
         self.conn.execute("PRAGMA busy_timeout = 15000")
-        self._ensure_fully_paid_triggers()
         self.create_tables()
         self._ensure_order_columns()
         self._ensure_order_received_columns()
@@ -100,6 +99,7 @@ class DatabaseManager:
         self._ensure_warehouse_tables()
         self.ensure_column("projects", "orders_cost_coef", "REAL DEFAULT 1.8")        
         self._ensure_indexes()
+        self._ensure_fully_paid_triggers()   # после создания всех таблиц
 
         # ================= Переписка (IMAP) =================
     def _ensure_mail_tables(self):
@@ -150,6 +150,13 @@ class DatabaseManager:
     def _ensure_fully_paid_triggers(self):
         """fully_paid проставляется автоматически: все платежи оплачены
         и их сумма покрывает сумму счёта (total → кол-во×цена → сумма позиций)."""
+        if getattr(self, '_fp_triggers_done', False):
+            return
+        have = {r[0] for r in self.conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'")}
+        if not {'purchase_payments', 'purchase_specifications',
+                'purchase_spec_items'} <= have:
+            return          # таблицы ещё не созданы
         def expr(sid):
             return f"""COALESCE((
               SELECT CASE WHEN st.cnt > 0 AND st.unpaid = 0 AND st.total > 0
@@ -205,6 +212,7 @@ class DatabaseManager:
         END;
         """)
         self.conn.commit()
+        self._fp_triggers_done = True
         self.sync_all_specs_paid()
 
     def sync_all_specs_paid(self):
@@ -1829,6 +1837,7 @@ class DatabaseManager:
 
     # === Спецификации закупок ===
     def get_purchase_specifications(self, project_id):
+        self._ensure_fully_paid_triggers()
         c = self.conn.cursor()
         c.execute("SELECT * FROM purchase_specifications WHERE project_id=? ORDER BY id", (project_id,))
         return c.fetchall()
