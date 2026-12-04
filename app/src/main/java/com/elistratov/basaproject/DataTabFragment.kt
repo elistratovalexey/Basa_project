@@ -115,7 +115,14 @@ class DataTabFragment : Fragment() {
         val proj = spinner.selectedItem?.toString()?.takeIf { it != ALL }
         val q = search.text.toString()
         records = when {
-            tab == "correspondence" -> MailHelper.records(requireContext(), proj, q)
+            tab == "correspondence" -> {
+                val extra = mutableListOf<DatabaseHelper.TabRecord>()
+                MailHelper.addressBook(requireContext())?.let { extra.add(it) }
+                MailHelper.senderAccounts(requireContext())?.let { extra.add(it) }
+                val body = MailHelper.records(requireContext(), proj, q)
+                val qq = q.trim().lowercase()
+                extra.filter { qq.isEmpty() || (it.title + "\n" + it.details).lowercase().contains(qq) } + body
+            }
             tab == "nomenclature" -> DirsHelper.nomenclature(requireContext(), q)
             tab == "directories" -> DirsHelper.directories(requireContext(), q)
             !db.isDatabaseReady() -> listOf(DatabaseHelper.TabRecord("База не загружена", "Нажмите ⚙️, настройте облако Mail.ru и нажмите «Синхронизировать» на главном экране."))

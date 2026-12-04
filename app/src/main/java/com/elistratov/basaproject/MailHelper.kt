@@ -177,6 +177,7 @@ object MailHelper {
                     if (risk) det.append("⚠ Риски: ${c.s("risk_words")}\n")
                     if (wait) det.append("✉ Требует ответа\n")
                     if (c.i("order_batch_id") > 0) det.append("🔗 Заказ №${c.i("order_batch_id")}\n")
+                    else if (c.i("spec_id") > 0) det.append("🔗 Счёт №${c.i("spec_id")} (ЗАКУПКИ РОССИЯ)\n")
                     if (c.s("invoice_number").isNotEmpty()) det.append("Инвойс: ${c.s("invoice_number")}\n")
                     if (c.s("note").isNotEmpty()) det.append("Заметка: ${c.s("note")}\n")
                     db.rawQuery("SELECT kind, value, extra FROM extracted WHERE msg_id=? ORDER BY kind, id", arrayOf(mid.toString())).use { e ->
@@ -214,6 +215,51 @@ object MailHelper {
         } finally { db.close() }
         val q = search.trim().lowercase()
         return if (q.isEmpty()) out else out.filter { (it.title + "\n" + it.details).lowercase().contains(q) }
+    }
+
+    /** Адресная книга (Фамилия, Имя, e-mail) из mail.db. */
+    fun addressBook(context: Context): DatabaseHelper.TabRecord? {
+        val db = open(context) ?: return null
+        return try {
+            val sb = StringBuilder("Адресная книга:")
+            var cnt = 0
+            db.rawQuery("SELECT last_name, first_name, email, position, note FROM address_book " +
+                "ORDER BY last_name, first_name, email", null).use { c ->
+                while (c.moveToNext()) {
+                    cnt++
+                    val name = "${c.s("last_name")} ${c.s("first_name")}".trim()
+                    sb.append("\n\n• ${if (name.isEmpty()) c.s("email") else name}")
+                    sb.append("\n  ${c.s("email")}")
+                    if (c.s("position").isNotEmpty()) sb.append("\n  ${c.s("position")}")
+                    if (c.s("note").isNotEmpty()) sb.append("\n  ${c.s("note")}")
+                }
+            }
+            if (cnt > 0) DatabaseHelper.TabRecord("📇 Адресная книга ($cnt)", sb.toString()) else null
+        } catch (e: Exception) { null } finally { db.close() }
+    }
+
+    /** База отправителей (SMTP). Пароли НЕ читаются и не показываются. */
+    fun senderAccounts(context: Context): DatabaseHelper.TabRecord? {
+        val db = open(context) ?: return null
+        return try {
+            val sb = StringBuilder("База электронных почт (отправители):")
+            var cnt = 0
+            db.rawQuery("SELECT title, last_name, first_name, email, smtp_host, smtp_port, " +
+                "is_default, local_only, note FROM sender_accounts " +
+                "ORDER BY is_default DESC, title, email", null).use { c ->
+                while (c.moveToNext()) {
+                    cnt++
+                    val name = "${c.s("last_name")} ${c.s("first_name")}".trim()
+                    sb.append("\n\n• ${if (c.i("is_default") == 1) "⭐ " else ""}${if (name.isEmpty()) c.s("email") else name}")
+                    if (c.s("title").isNotEmpty()) sb.append(" · ${c.s("title")}")
+                    sb.append("\n  ${c.s("email")}")
+                    sb.append("\n  SMTP ${c.s("smtp_host")}:${c.i("smtp_port")}")
+                    sb.append("\n  пароль: ${if (c.i("local_only") == 1) "только на том ПК" else "в облаке"}")
+                    if (c.s("note").isNotEmpty()) sb.append("\n  ${c.s("note")}")
+                }
+            }
+            if (cnt > 0) DatabaseHelper.TabRecord("📤 База отправителей ($cnt)", sb.toString()) else null
+        } catch (e: Exception) { null } finally { db.close() }
     }
 
     fun workNames(context: Context): DatabaseHelper.TabRecord? {

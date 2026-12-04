@@ -342,7 +342,8 @@ class DatabaseHelper(private val context: Context) : SQLiteOpenHelper(context, "
         val dur: Double, val unit: String, val endPlan: String, val endFact: String, val comment: String,
         val progress: Int, val milestone: Boolean, val baseStart: String, val baseEnd: String,
         val blocked: Boolean, val reason: String, val blockedNote: String, val cost: Double,
-        val linkBatch: Int, val autoDates: Boolean, val notifyDays: Int
+        val linkBatch: Int, val autoDates: Boolean, val notifyDays: Int,
+        val remindDate: String = "", val linkSpec: Int = 0
     )
 
     private fun pfOrderDates(batchId: Int): String {
@@ -386,7 +387,8 @@ class DatabaseHelper(private val context: Context) : SQLiteOpenHelper(context, "
         val pfCols = listOf("subproject", "responsible", "start_plan", "start_fact", "duration_qty",
             "duration_unit", "end_plan", "end_fact", "comment", "progress", "is_milestone",
             "baseline_start", "baseline_end", "is_blocked", "delay_reason", "blocked_note",
-            "cost_weight", "link_order_batch", "auto_dates", "notify_days")
+            "cost_weight", "link_order_batch", "auto_dates", "notify_days",
+            "remind_date", "link_spec_id")
         val projects = if (project != null) listOf(project) else getProjectNames()
         for (name in projects) {
             val pid = projectId(name) ?: continue
@@ -401,7 +403,8 @@ class DatabaseHelper(private val context: Context) : SQLiteOpenHelper(context, "
                     c.s("end_plan"), c.s("end_fact"), c.s("comment"), c.i("progress"), c.i("is_milestone") == 1,
                     c.s("baseline_start"), c.s("baseline_end"), c.i("is_blocked") == 1, c.s("delay_reason"),
                     c.s("blocked_note"), c.d("cost_weight"), c.i("link_order_batch"), c.i("auto_dates") == 1,
-                    if (nd > 0) nd else 3
+                    if (nd > 0) nd else 3,
+                    c.s("remind_date"), c.i("link_spec_id")
                 ))
             }
             if (works.isEmpty()) continue
@@ -492,6 +495,12 @@ class DatabaseHelper(private val context: Context) : SQLiteOpenHelper(context, "
                         if (d < 0) notes.add(Triple(0, -d, "🔴 №${w.number} ${w.name}: ПРОСРОЧКА ${-d} дн (дедлайн ${w.endPlan})"))
                         else if (d <= w.notifyDays) notes.add(Triple(3, d, "№${w.number} ${w.name}: дедлайн через $d дн (${w.endPlan})"))
                     }
+                    val rd = parseDate(w.remindDate)
+                    if (rd != null) {
+                        val dr = daysBetween(rd, today)
+                        if (dr < 0) notes.add(Triple(1, -dr, "🔔 №${w.number} ${w.name}: напоминание просрочено на ${-dr} дн (${w.remindDate})"))
+                        else if (dr <= 3) notes.add(Triple(1, dr, "🔔 №${w.number} ${w.name}: напоминание ${if (dr == 0) "сегодня" else "через $dr дн"} (${w.remindDate})"))
+                    }
                 }
                 val marks = (if (w.blocked) "🔒 " else "") + (if (critical) "★ " else "") + (if (w.milestone) "⚑ " else "")
                 val det = buildString {
@@ -516,7 +525,15 @@ class DatabaseHelper(private val context: Context) : SQLiteOpenHelper(context, "
                     if (w.linkBatch > 0) {
                         append("Связан заказ: №${w.linkBatch} (${pfOrderDates(w.linkBatch)})\n")
                         if (w.autoDates) append("Автодаты из заказа: включены\n")
+                    } else if (w.linkSpec > 0) {
+                        append("Связан счёт (ЗАКУПКИ РОССИЯ): №${w.linkSpec}")
+                        rows("SELECT supplier, name, total, currency FROM purchase_specifications WHERE id=?",
+                             arrayOf(w.linkSpec.toString())) { sc ->
+                            append(" · ${sc.s("supplier")} · ${sc.s("name")} · ${fmtMoney(sc.d("total"))} ${sc.s("currency")}")
+                        }
+                        append("\n")
                     }
+                    if (w.remindDate.isNotEmpty()) append("🔔 Дата напоминания: ${w.remindDate}\n")
                     append("Уведомлять за: ${w.notifyDays} дн.\n")
                     if (w.cost > 0) append("Стоимость: ${fmtMoney(w.cost)} ₽\n")
                     if (w.comment.isNotEmpty()) append("Комментарии: ${w.comment}\n")
@@ -716,6 +733,7 @@ class DatabaseHelper(private val context: Context) : SQLiteOpenHelper(context, "
         val itemStatus: String
     ) {
         val rest: Double get() = quantity - qtyReceived
+        val amount: Double get() = quantity * parseNum(price)
     }
 
     fun batchOverdue(b: OrderBatch): Boolean {
@@ -729,6 +747,26 @@ class DatabaseHelper(private val context: Context) : SQLiteOpenHelper(context, "
 
     fun getDistinctProjects(): List<String> = distinctValues("project_name")
     fun getDistinctManufacturers(): List<String> = distinctValues("manufacturer")
+    fun getDistinctDeliveryNumbers(): List<String> = distinctValues("delivery_number")
+
+    /** Итог заказа: Σ(кол-во × цена) по валютам + сумма в рублях. */
+    fun orderTotal(batchId: Int): String {
+        val per = linkedMapOf<String, Double>()
+        for (it in getOrderItems(batchId)) {
+            val cur = normCurrency(it.currency)
+            per[cur] = (per[cur] ?: 0.0) + it.amount
+        }
+        if (per.isEmpty()) return "Позиций: 0 · суммы не заполнены"
+        var rub = 0.0
+        val parts = mutableListOf<String>()
+        for ((cur, v) in per) {
+            if (v == 0.0) continue
+            parts.add("$cur ${fmtMoney(v)}")
+            rub += v * getRate(cur)
+        }
+        val n = getOrderItems(batchId).size
+        return "Позиций: $n · " + parts.joinToString(" · ") + " · ИТОГО в ₽: ${fmtMoney(rub)}"
+    }
 
     private fun distinctValues(column: String): List<String> {
         val list = mutableListOf("Все")
