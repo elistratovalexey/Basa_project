@@ -11,7 +11,7 @@ import ssl
 import threading
 import tkinter as tk
 from email.message import EmailMessage
-from email.utils import formatdate
+from email.utils import formataddr, formatdate
 from tkinter import ttk, messagebox
 
 
