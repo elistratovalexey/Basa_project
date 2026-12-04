@@ -733,7 +733,21 @@ class DatabaseHelper(private val context: Context) : SQLiteOpenHelper(context, "
         val itemStatus: String
     ) {
         val rest: Double get() = quantity - qtyReceived
-        val amount: Double get() = quantity * parseNum(price)
+        val amount: Double get() = quantity * parsePrice()
+
+        /** Свой парсер: вложенный data class не видит методы DatabaseHelper. */
+        private fun parsePrice(): Double {
+            val t = price.replace("\u00A0", "").replace(" ", "").replace("'", "")
+            val c = t.filter { it.isDigit() || it == ',' || it == '.' || it == '-' }
+            if (c.isEmpty()) return 0.0
+            val lc = c.lastIndexOf(','); val ld = c.lastIndexOf('.')
+            val norm = when {
+                lc >= 0 && ld >= 0 -> if (lc > ld) c.replace(".", "").replace(',', '.') else c.replace(",", "")
+                lc >= 0 -> c.replace(',', '.')
+                else -> c
+            }
+            return norm.toDoubleOrNull() ?: 0.0
+        }
     }
 
     fun batchOverdue(b: OrderBatch): Boolean {

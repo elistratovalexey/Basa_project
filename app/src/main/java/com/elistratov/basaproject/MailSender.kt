@@ -140,7 +140,8 @@ object MailSender {
 
             if (!sender.ssl && sender.port == 587) {
                 cmd("STARTTLS", 220)
-                val ssl = SSLSocketFactory.getDefault().createSocket(sock, sender.host, sender.port, true)
+                val factory = SSLSocketFactory.getDefault() as SSLSocketFactory
+                val ssl = factory.createSocket(sock, sender.host, sender.port, true)
                     as javax.net.ssl.SSLSocket
                 ssl.startHandshake()
                 sock = ssl
@@ -151,7 +152,6 @@ object MailSender {
 
             cmd("AUTH LOGIN", 334)
             cmd(b64(sender.login), 334)
-            val auth = reply().let { }
             wr.print(b64(sender.password) + "\r\n"); wr.flush()
             val ok = reply()
             if (!ok.startsWith("235")) throw SmtpError("Авторизация не прошла: $ok")
