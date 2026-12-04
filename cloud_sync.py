@@ -268,10 +268,31 @@ def load_config(app_dir=None):
 
 
 def save_config(app_dir=None, cfg=None):
-    """Сохраняет настройки в папку ДАННЫХ (переживает переустановку)."""
+    """Сохраняет настройки в папку ДАННЫХ (переживает переустановку).
+
+    Защита: принимает и save_config(cfg); пустой cfg ничего не стирает;
+    существующие логин/пароль не затираются пустыми значениями.
+    """
+    if isinstance(app_dir, dict) and cfg is None:
+        cfg, app_dir = app_dir, None
     cfg = cfg or {}
     path = config_file_path(app_dir, for_write=True)
-    data = {k: v for k, v in cfg.items() if not k.startswith("_")}
+    if not cfg:
+        return path                      # нечего сохранять — файл не трогаем
+    old = {}
+    if os.path.isfile(path):
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                prev = json.load(f)
+            if isinstance(prev, dict):
+                old = prev
+        except Exception:
+            pass
+    data = dict(old)                     # сохраняем поля, которых нет в cfg
+    data.update({k: v for k, v in cfg.items() if not k.startswith("_")})
+    for k in ("user", "password", "url", "remote_dir"):
+        if not data.get(k) and old.get(k):
+            data[k] = old[k]             # пустое значение не стирает учётные данные
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, "w", encoding="utf-8") as f:
         json.dump(data, f, ensure_ascii=False, indent=2)

@@ -47,7 +47,7 @@ def set_report_email(addr):
         cfg["report_email"] = addr
         try:
             from cloud_sync import save_config
-            save_config(cfg)
+            save_config(cfg=cfg)
             return True
         except Exception:
             pass
