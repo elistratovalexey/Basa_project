@@ -32,23 +32,62 @@ object MailSender {
 
     private fun b64(s: String) = Base64.encodeToString(s.toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
 
+    /** Почему список отправителей пуст — точная причина. */
+    fun diagnostics(context: Context): String {
+        val f = context.getDatabasePath("mail.db")
+        if (!f.exists()) return "На телефоне нет mail.db.\nWindows: «Переписка → Синхронизация», затем здесь «Синхронизировать»."
+        if (f.length() < 100) return "mail.db повреждена (${f.length()} байт). Повторите синхронизацию."
+        val db = MailDb.open(context) ?: return "mail.db не открывается. Повторите синхронизацию."
+        return try {
+            val tables = HashSet<String>()
+            db.rawQuery("SELECT name FROM sqlite_master WHERE type='table'", null).use { c ->
+                while (c.moveToNext()) tables.add(c.getString(0))
+            }
+            if ("sender_accounts" !in tables)
+                return "В mail.db нет таблицы sender_accounts.\nОбновите Windows-программу, добавьте отправителя и нажмите «Переписка → Синхронизация»."
+            val n = db.rawQuery("SELECT COUNT(*) FROM sender_accounts", null).use { if (it.moveToFirst()) it.getInt(0) else 0 }
+            if (n == 0) return "База отправителей пуста (0 записей).\nДобавьте отправителя в Windows и синхронизируйте «Переписку»."
+            val withPass = db.rawQuery("SELECT COUNT(*) FROM sender_accounts WHERE IFNULL(password,'')!=''", null)
+                .use { if (it.moveToFirst()) it.getInt(0) else 0 }
+            "Записей: $n, с паролем в базе: $withPass.\nЕсли пароль хранится только на ПК — введите его в поле «Пароль»."
+        } catch (e: Exception) {
+            "Ошибка чтения sender_accounts: ${e.message}"
+        } finally { db.close() }
+    }
+
+    private fun cols(db: android.database.sqlite.SQLiteDatabase, table: String): Set<String> {
+        val out = HashSet<String>()
+        try {
+            db.rawQuery("PRAGMA table_info($table)", null).use { c ->
+                while (c.moveToNext()) out.add(c.getString(1))
+            }
+        } catch (e: Exception) { }
+        return out
+    }
+
     /** Отправители из mail.db (пароль читается, но нигде не отображается). */
     fun senders(context: Context): List<Sender> {
         val out = mutableListOf<Sender>()
         val db = MailDb.open(context) ?: return out
         try {
-            db.rawQuery(
-                "SELECT id, email, login, password, smtp_host, smtp_port, smtp_ssl, " +
-                    "last_name, first_name, title, local_only, is_default FROM sender_accounts " +
-                    "ORDER BY is_default DESC, title, email", null
-            ).use { c ->
+            val have = cols(db, "sender_accounts")
+            if ("email" !in have) return out
+            fun pick(vararg names: String): String =
+                names.firstOrNull { it in have } ?: names.last()
+            val sql = "SELECT " + listOf(
+                pick("id"), pick("email"), pick("login"), pick("password"),
+                pick("smtp_host"), pick("smtp_port"), pick("smtp_ssl"),
+                pick("last_name"), pick("first_name"), pick("title"),
+                pick("local_only"), pick("is_default")
+            ).distinct().joinToString(", ") + " FROM sender_accounts"
+            db.rawQuery(sql, null).use { c ->
+                fun s(col: String): String {
+                    val i = c.getColumnIndex(col); return if (i >= 0 && !c.isNull(i)) c.getString(i) else ""
+                }
+                fun i(col: String): Int {
+                    val i = c.getColumnIndex(col); return if (i >= 0 && !c.isNull(i)) c.getInt(i) else 0
+                }
                 while (c.moveToNext()) {
-                    fun s(col: String): String {
-                        val i = c.getColumnIndex(col); return if (i >= 0 && !c.isNull(i)) c.getString(i) else ""
-                    }
-                    fun i(col: String): Int {
-                        val i = c.getColumnIndex(col); return if (i >= 0 && !c.isNull(i)) c.getInt(i) else 0
-                    }
                     val name = "${s("last_name")} ${s("first_name")}".trim()
                     out.add(
                         Sender(
@@ -56,13 +95,16 @@ object MailSender {
                             login = s("login").ifEmpty { s("email") }, password = s("password"),
                             host = s("smtp_host").ifEmpty { "smtp.mail.ru" },
                             port = i("smtp_port").let { if (it > 0) it else 465 },
-                            ssl = i("smtp_ssl") == 1, displayName = name, title = s("title"),
+                            ssl = if ("smtp_ssl" in have) i("smtp_ssl") == 1 else true,
+                            displayName = name, title = s("title"),
                             localOnly = i("local_only") == 1, isDefault = i("is_default") == 1
                         )
                     )
                 }
             }
+            out.sortWith(compareByDescending<Sender> { it.isDefault }.thenBy { it.title })
         } catch (e: Exception) {
+            android.util.Log.e("MailSender", "senders: ${e.message}")
         } finally { db.close() }
         return out
     }
@@ -72,18 +114,19 @@ object MailSender {
         val out = mutableListOf<Contact>()
         val db = MailDb.open(context) ?: return out
         try {
-            db.rawQuery(
-                "SELECT last_name, first_name, email FROM address_book " +
-                    "ORDER BY last_name, first_name, email", null
-            ).use { c ->
+            val have = cols(db, "address_book")
+            if ("email" !in have) return out
+            val ln = if ("last_name" in have) "last_name" else "''"
+            val fn = if ("first_name" in have) "first_name" else "''"
+            db.rawQuery("SELECT $ln AS ln, $fn AS fn, email FROM address_book ORDER BY ln, fn, email", null).use { c ->
                 while (c.moveToNext()) {
-                    val ln = if (c.isNull(0)) "" else c.getString(0)
-                    val fn = if (c.isNull(1)) "" else c.getString(1)
-                    val em = if (c.isNull(2)) "" else c.getString(2)
-                    if (em.isNotEmpty()) out.add(Contact("$ln $fn".trim(), em))
+                    val name = "${c.getString(0) ?: ""} ${c.getString(1) ?: ""}".trim()
+                    val em = c.getString(2) ?: ""
+                    if (em.isNotEmpty()) out.add(Contact(name, em))
                 }
             }
         } catch (e: Exception) {
+            android.util.Log.e("MailSender", "contacts: ${e.message}")
         } finally { db.close() }
         return out
     }

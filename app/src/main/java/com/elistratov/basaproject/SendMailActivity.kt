@@ -84,6 +84,7 @@ class SendMailActivity : AppCompatActivity() {
 
         senders = MailSender.senders(this)
         contacts = MailSender.contacts(this)
+        if (senders.isEmpty()) status.text = MailSender.diagnostics(this)
         spFrom.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_item,
             if (senders.isEmpty()) listOf("— нет отправителей —") else senders.map { it.label }).also {
             it.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
@@ -125,7 +126,7 @@ class SendMailActivity : AppCompatActivity() {
 
         btn.setOnClickListener {
             val sender = senders.getOrNull(spFrom.selectedItemPosition)
-            if (sender == null) { toast("Добавьте отправителя в Windows: «База отправителей»"); return@setOnClickListener }
+            if (sender == null) { toast(MailSender.diagnostics(this)); return@setOnClickListener }
             val to = MailSender.emails(etTo.text.toString())
             if (to.isEmpty()) { toast("Укажите e-mail получателя"); return@setOnClickListener }
             val pass = etPass.text.toString().trim()
@@ -148,6 +149,19 @@ class SendMailActivity : AppCompatActivity() {
                     runOnUiThread { status.text = "✗ $m"; btn.isEnabled = true }
                 }
             }.start()
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        val fresh = MailSender.senders(this)
+        if (fresh.size != senders.size) {
+            senders = fresh
+            spFrom.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_item,
+                if (senders.isEmpty()) listOf("— нет отправителей —") else senders.map { it.label }).also {
+                it.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
+            }
+            status.text = if (senders.isEmpty()) MailSender.diagnostics(this) else ""
         }
     }
 
