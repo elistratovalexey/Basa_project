@@ -1,9 +1,11 @@
 # -*- coding: utf-8 -*-
-"""Отправка писем по SMTP (Mail.ru) + формирование отчёта по работе План-Факта.
+"""Отправка писем по SMTP (Mail.ru) + отчёт по работе План-Факта + адресная книга.
 
-Адрес получателя хранится в настройках облака (cloud_config.json → report_email).
-Логин/пароль приложения берутся из настроек почты (mail_db, пароль локально).
+Адрес получателя по умолчанию — в настройках облака (cloud_config.json → report_email).
+Логин/пароль приложения — из настроек почты (mail_db, пароль хранится локально).
+Адресная книга — в mail.db (синхронизируется между устройствами).
 """
+import re
 import smtplib
 import ssl
 import threading
@@ -17,9 +19,19 @@ class MailSendError(Exception):
     pass
 
 
+RE_EMAIL = re.compile(r"[\w.+-]+@[\w-]+\.[\w.-]+")
+
+
 # ======================================================================
+def _mdb(app=None):
+    mdb = getattr(app, "mail_db", None) if app is not None else None
+    if mdb is None:
+        from mail_db import MailDatabase
+        mdb = MailDatabase()
+    return mdb
+
+
 def get_report_email():
-    """Адрес получателя отчётов из настроек облака."""
     try:
         from cloud_sync import load_config
         return (load_config().get("report_email") or "").strip()
@@ -28,7 +40,6 @@ def get_report_email():
 
 
 def set_report_email(addr):
-    """Сохраняет адрес получателя в настройки облака."""
     addr = (addr or "").strip()
     try:
         from cloud_sync import load_config
@@ -40,7 +51,6 @@ def set_report_email(addr):
             return True
         except Exception:
             pass
-        # запасной путь — прямая запись в cloud_config.json
         import json
         import os
         try:
@@ -57,15 +67,51 @@ def set_report_email(addr):
         return False
 
 
+def extract_emails(text):
+    """Из строк вида «Иванов Иван <a@b.ru>, c@d.ru» достаёт адреса."""
+    return [m.group(0).lower() for m in RE_EMAIL.finditer(text or "")]
+
+
+def display_name(row):
+    name = f'{row["last_name"] or ""} {row["first_name"] or ""}'.strip()
+    return f'{name} <{row["email"]}>' if name else row["email"]
+
+
+def book_values(app=None):
+    """Список строк для выпадающего списка «Кому»."""
+    try:
+        mdb = _mdb(app)
+        if not hasattr(mdb, "get_address_book"):
+            return []
+        return [display_name(r) for r in mdb.get_address_book()]
+    except Exception:
+        return []
+
+
+def remember_addresses(emails, app=None):
+    """Новые адреса — в книгу; Фамилия/Имя разбираются из локальной части."""
+    added = []
+    try:
+        mdb = _mdb(app)
+        if not hasattr(mdb, "add_address"):
+            return added
+        for em in emails:
+            em = (em or "").strip().lower()
+            if not em or mdb.address_exists(em):
+                continue
+            local = em.split("@")[0]
+            parts = [p for p in re.split(r"[._\-]+", local) if p and not p.isdigit()]
+            last = parts[0].capitalize() if parts else ""
+            first = parts[1].capitalize() if len(parts) > 1 else ""
+            if mdb.add_address(last, first, em, "", "добавлено автоматически"):
+                added.append(em)
+    except Exception as e:
+        print(f"[mail_send] адресная книга: {e}")
+    return added
+
+
 def _sender_cfg(app=None):
-    """Логин/пароль SMTP — из настроек почты (mail_db)."""
-    mdb = getattr(app, "mail_db", None) if app is not None else None
-    if mdb is None:
-        try:
-            from mail_db import MailDatabase
-            mdb = MailDatabase()
-        except Exception as e:
-            raise MailSendError(f"База настроек почты недоступна: {e}")
+    mdb = _mdb(app)
     st = mdb.get_settings()
     if not st.get("email") or not st.get("password"):
         raise MailSendError("Не заданы e-mail или пароль приложения.\n"
@@ -75,14 +121,10 @@ def _sender_cfg(app=None):
 
 
 def send_mail(to_addrs, subject, body, app=None, log=print):
-    """Отправка через smtp.mail.ru:465 (SSL). to_addrs — строка или список."""
-    if isinstance(to_addrs, str):
-        to_list = [a.strip() for a in to_addrs.replace(";", ",").split(",") if a.strip()]
-    else:
-        to_list = [str(a).strip() for a in to_addrs if str(a).strip()]
+    to_list = extract_emails(to_addrs if isinstance(to_addrs, str) else ", ".join(to_addrs))
     if not to_list:
         raise MailSendError("Не указан адрес получателя.\n"
-                            "Задайте его в «Облако → Подключение → E-mail для отчётов».")
+                            "Выберите из «Адресной книги» или введите e-mail.")
     st = _sender_cfg(app)
     user = st["email"].strip()
     pwd = st["password"]
@@ -118,7 +160,6 @@ def send_mail(to_addrs, subject, body, app=None, log=print):
 
 # ======================================================================
 def build_work_report(db, project, row, metrics=None):
-    """Тема и тело письма по строке План-Факта."""
     row = dict(row)
     mm = metrics or {}
     name = row.get("name") or ""
@@ -128,7 +169,7 @@ def build_work_report(db, project, row, metrics=None):
 
     def g(k, d="—"):
         v = row.get(k)
-        return d if v in (None, "", 0) and k not in ("progress",) else v
+        return d if v in (None, "") else v
 
     def money(v):
         try:
@@ -190,31 +231,33 @@ def build_work_report(db, project, row, metrics=None):
 
 # ======================================================================
 class ReportMailDialog(tk.Toplevel):
-    """Предпросмотр и отправка письма по работе План-Факта."""
+    """Предпросмотр и отправка письма: «Кому» — список из адресной книги."""
 
     def __init__(self, parent, app, subject, body, to_default=""):
         super().__init__(parent)
         self.app = app
         self.title("Отправить письмо по работе")
-        self.geometry("860x640")
+        self.geometry("900x660")
         self.transient(parent)
         self._busy = False
 
         f = ttk.Frame(self, padding=10)
         f.pack(fill="x")
         ttk.Label(f, text="Кому:").grid(row=0, column=0, sticky="w")
-        self.e_to = ttk.Entry(f, width=70)
-        self.e_to.grid(row=0, column=1, sticky="ew", pady=3)
-        self.e_to.insert(0, to_default)
+        self.c_to = ttk.Combobox(f, width=58)
+        self.c_to.grid(row=0, column=1, sticky="ew", pady=3)
+        ttk.Button(f, text="Адресная книга", command=self.open_book).grid(
+            row=0, column=2, sticky="w", padx=6)
         ttk.Label(f, text="Тема:").grid(row=1, column=0, sticky="w")
         self.e_subj = ttk.Entry(f, width=70)
-        self.e_subj.grid(row=1, column=1, sticky="ew", pady=3)
+        self.e_subj.grid(row=1, column=1, columnspan=2, sticky="ew", pady=3)
         self.e_subj.insert(0, subject)
         f.grid_columnconfigure(1, weight=1)
 
-        ttk.Label(self, padding=(10, 0), foreground="gray",
-                  text="Адрес по умолчанию задаётся в «Облако → Подключение → E-mail для отчётов». "
-                       "Несколько адресов — через запятую."
+        ttk.Label(self, padding=(10, 0), foreground="gray", justify="left",
+                  text="Выберите получателя из списка или впишите e-mail вручную "
+                       "(несколько — через запятую).\n"
+                       "Новые адреса сохраняются в адресную книгу автоматически."
                   ).pack(fill="x")
 
         bf = ttk.LabelFrame(self, text="Текст письма", padding=6)
@@ -234,45 +277,91 @@ class ReportMailDialog(tk.Toplevel):
         self.lbl = ttk.Label(bot, text="", foreground="#0066cc")
         self.lbl.pack(side=tk.LEFT, padx=12)
         self.bind("<Escape>", lambda e: self.destroy())
+
+        self.refresh_book()
+        if to_default:
+            self.c_to.set(self._match_default(to_default))
         self.update_idletasks()
         try:
             self.grab_set()
         except tk.TclError:
             pass
 
+    def _match_default(self, addr):
+        """Подставляет «Фамилия Имя <email>», если адрес есть в книге."""
+        addr = (addr or "").strip().lower()
+        try:
+            mdb = _mdb(self.app)
+            if hasattr(mdb, "get_address_book"):
+                for r in mdb.get_address_book():
+                    if (r["email"] or "").lower() == addr:
+                        return display_name(r)
+        except Exception:
+            pass
+        return addr
+
+    def refresh_book(self):
+        vals = book_values(self.app)
+        cur = self.c_to.get()
+        self.c_to["values"] = vals
+        if cur:
+            self.c_to.set(cur)
+        elif vals:
+            self.c_to.set(vals[0])
+
+    def open_book(self):
+        try:
+            from dialogs.address_book_dialog import AddressBookDialog
+        except ImportError as e:
+            messagebox.showerror("Адресная книга",
+                                 f"Модуль недоступен:\n{e}", parent=self)
+            return
+        dlg = AddressBookDialog(self, _mdb(self.app), on_changed=self.refresh_book)
+        self.wait_window(dlg)
+        self.refresh_book()
+
     def send(self):
         if self._busy:
             return
-        to = self.e_to.get().strip()
+        raw = self.c_to.get().strip()
+        emails = extract_emails(raw)
+        if not emails:
+            messagebox.showwarning("Внимание",
+                                   "Выберите получателя из списка или введите e-mail!",
+                                   parent=self)
+            return
         subj = self.e_subj.get().strip()
         body = self.txt.get("1.0", tk.END).rstrip()
-        if not to:
-            messagebox.showwarning("Внимание", "Укажите адрес получателя!", parent=self)
-            return
         self._busy = True
         self.btn.config(state="disabled")
         self.lbl.config(foreground="#0066cc", text="Отправка…")
-        set_report_email(to.split(",")[0].strip())
+        set_report_email(emails[0])
 
         def work():
             try:
-                send_mail(to, subj, body, app=self.app, log=print)
-                self.after(0, self._done)
+                send_mail(raw, subj, body, app=self.app, log=print)
+                added = remember_addresses(emails, app=self.app)
+                self.after(0, lambda: self._done(added))
             except Exception as e:
                 m = f"{type(e).__name__}: {e}"
                 self.after(0, lambda x=m: self._fail(x))
         threading.Thread(target=work, daemon=True).start()
 
-    def _done(self):
+    def _done(self, added):
         self._busy = False
         self.btn.config(state="normal")
+        self.refresh_book()
         self.lbl.config(foreground="#198754", text="✓ Письмо отправлено")
         try:
             if hasattr(self.app, "log_action"):
-                self.app.log_action(f"План-Факт: письмо отправлено на {self.e_to.get().strip()}")
+                self.app.log_action(f"План-Факт: письмо отправлено на {self.c_to.get().strip()}")
         except Exception:
             pass
-        messagebox.showinfo("Почта", "Письмо отправлено.", parent=self)
+        msg = "Письмо отправлено."
+        if added:
+            msg += ("\n\nВ адресную книгу добавлены:\n" + "\n".join(added) +
+                    "\n\nОткройте «Адресная книга» и уточните Фамилию и Имя.")
+        messagebox.showinfo("Почта", msg, parent=self)
         self.destroy()
 
     def _fail(self, err):

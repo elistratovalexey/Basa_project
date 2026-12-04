@@ -62,6 +62,59 @@ def _paths():
 
 
 class MailDatabase:
+    # ================= Адресная книга =================
+    def _ensure_address_book(self):
+        self.conn.execute("""CREATE TABLE IF NOT EXISTS address_book (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            last_name TEXT DEFAULT '',
+            first_name TEXT DEFAULT '',
+            email TEXT UNIQUE NOT NULL,
+            position TEXT DEFAULT '',
+            note TEXT DEFAULT '')""")
+        self.conn.commit()
+
+    def get_address_book(self):
+        self._ensure_address_book()
+        return self.conn.execute(
+            "SELECT * FROM address_book ORDER BY last_name, first_name, email").fetchall()
+
+    def add_address(self, last_name, first_name, email, position="", note=""):
+        email = (email or "").strip().lower()
+        if not email or "@" not in email:
+            return False
+        self._ensure_address_book()
+        try:
+            self.conn.execute("""INSERT INTO address_book
+                (last_name, first_name, email, position, note) VALUES (?,?,?,?,?)""",
+                ((last_name or "").strip(), (first_name or "").strip(),
+                 email, (position or "").strip(), (note or "").strip()))
+            self.conn.commit()
+            return True
+        except sqlite3.IntegrityError:
+            return False
+
+    def update_address(self, aid, last_name, first_name, email, position="", note=""):
+        email = (email or "").strip().lower()
+        if not email or "@" not in email:
+            return False
+        try:
+            self.conn.execute("""UPDATE address_book
+                SET last_name=?, first_name=?, email=?, position=?, note=? WHERE id=?""",
+                ((last_name or "").strip(), (first_name or "").strip(), email,
+                 (position or "").strip(), (note or "").strip(), aid))
+            self.conn.commit()
+            return True
+        except sqlite3.IntegrityError:
+            return False
+
+    def delete_address(self, aid):
+        self.conn.execute("DELETE FROM address_book WHERE id=?", (aid,))
+        self.conn.commit()
+
+    def address_exists(self, email):
+        self._ensure_address_book()
+        return self.conn.execute("SELECT id FROM address_book WHERE email=?",
+                                 ((email or "").strip().lower(),)).fetchone()
     def __init__(self, db_path=None, log=print):
         self.log = log
         data_dir, local_dir = _paths()
@@ -79,6 +132,7 @@ class MailDatabase:
         self.device = uuid.uuid4().hex[:8]
         self.fts = False
         self._create()
+        self._ensure_address_book()
 
     # ==================================================================
     def _create(self):
