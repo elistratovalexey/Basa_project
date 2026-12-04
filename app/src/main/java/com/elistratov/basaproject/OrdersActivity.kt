@@ -2,15 +2,12 @@ package com.elistratov.basaproject
 
 import android.content.SharedPreferences
 import android.os.Bundle
-import android.text.Editable
-import android.text.TextWatcher
 import android.view.View
 import android.view.ViewGroup
 import android.widget.AdapterView
 import android.widget.ArrayAdapter
 import android.widget.Button
 import android.widget.CheckBox
-import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ListView
 import android.widget.ScrollView
@@ -25,16 +22,19 @@ class OrdersActivity : AppCompatActivity() {
     private lateinit var spManufacturer: Spinner
     private lateinit var spReceived: Spinner
     private lateinit var spPayment: Spinner
-    private lateinit var etDelivery: EditText
+    private lateinit var spDelivery: Spinner
     private lateinit var cbPartial: CheckBox
     private lateinit var batchList: ListView
     private lateinit var batchAdapter: ArrayAdapter<String>
     private lateinit var tvHeader: TextView
+    private lateinit var tvTotal: TextView
     private lateinit var itemsBox: LinearLayout
     private lateinit var tvItemDetail: TextView
+
     private var allBatches: List<DatabaseHelper.OrderBatch> = emptyList()
     private var shownBatches: List<DatabaseHelper.OrderBatch> = emptyList()
     private var selectedItemView: TextView? = null
+    private var suppress = false
 
     private val syncListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
         if (key == "last_sync") runOnUiThread { reloadAfterSync() }
@@ -47,7 +47,9 @@ class OrdersActivity : AppCompatActivity() {
         val match = LinearLayout.LayoutParams.MATCH_PARENT
         val wrap = LinearLayout.LayoutParams.WRAP_CONTENT
 
-        val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(12), dp(8), dp(12), dp(8)) }
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL; setPadding(dp(12), dp(8), dp(12), dp(8))
+        }
 
         val row1 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         spProject = Spinner(this); spManufacturer = Spinner(this); spReceived = Spinner(this)
@@ -56,18 +58,20 @@ class OrdersActivity : AppCompatActivity() {
         root.addView(row1, LinearLayout.LayoutParams(match, wrap))
 
         val row2 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        etDelivery = EditText(this).apply { hint = "№ поставки"; setSingleLine() }
+        spDelivery = Spinner(this)
         spPayment = Spinner(this)
         cbPartial = CheckBox(this).apply { text = "Частично" }
         val btnReset = Button(this).apply { text = "✕" }
-        row2.addView(etDelivery, LinearLayout.LayoutParams(0, wrap, 1f))
+        row2.addView(spDelivery, LinearLayout.LayoutParams(0, wrap, 1f))
         row2.addView(spPayment, LinearLayout.LayoutParams(0, wrap, 1f))
         row2.addView(cbPartial, LinearLayout.LayoutParams(wrap, wrap))
         row2.addView(btnReset, LinearLayout.LayoutParams(wrap, wrap))
         root.addView(row2, LinearLayout.LayoutParams(match, wrap))
 
         batchList = ListView(this).apply { choiceMode = ListView.CHOICE_MODE_SINGLE }
-        batchAdapter = object : ArrayAdapter<String>(this, android.R.layout.simple_list_item_activated_1, mutableListOf<String>()) {
+        batchAdapter = object : ArrayAdapter<String>(
+            this, android.R.layout.simple_list_item_activated_1, mutableListOf<String>()
+        ) {
             override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
                 val v = super.getView(position, convertView, parent)
                 v.setBackgroundColor(batchColor(shownBatches.getOrNull(position)))
@@ -77,84 +81,109 @@ class OrdersActivity : AppCompatActivity() {
         batchList.adapter = batchAdapter
         root.addView(batchList, LinearLayout.LayoutParams(match, 0, 1f))
 
-        root.addView(View(this).apply { setBackgroundColor(0xFFCCCCCC.toInt()) }, LinearLayout.LayoutParams(match, dp(1)))
+        root.addView(View(this).apply { setBackgroundColor(0xFFCCCCCC.toInt()) },
+            LinearLayout.LayoutParams(match, dp(1)))
 
-        tvHeader = TextView(this).apply { textSize = 14f; setTextIsSelectable(true); text = "Выберите заказ в списке выше" }
+        tvHeader = TextView(this).apply {
+            textSize = 14f; setTextIsSelectable(true); text = "Выберите заказ в списке выше"
+        }
+        tvTotal = TextView(this).apply {
+            textSize = 15f; setPadding(0, dp(8), 0, dp(8))
+            setBackgroundColor(0xFFE8F0FE.toInt())
+        }
         itemsBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        tvItemDetail = TextView(this).apply { textSize = 14f; setTextIsSelectable(true); setPadding(0, dp(8), 0, dp(8)) }
+        tvItemDetail = TextView(this).apply {
+            textSize = 14f; setTextIsSelectable(true); setPadding(0, dp(8), 0, dp(8))
+        }
+
         val bottomBox = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             addView(tvHeader)
-            addView(TextView(this@OrdersActivity).apply { text = "Позиции заказа (нажмите для подробностей):"; textSize = 14f; setPadding(0, dp(10), 0, dp(4)) })
+            addView(tvTotal)
+            addView(TextView(this@OrdersActivity).apply {
+                text = "Позиции заказа (нажмите для подробностей):"
+                textSize = 14f; setPadding(0, dp(10), 0, dp(4))
+            })
             addView(itemsBox)
             addView(tvItemDetail)
         }
-        val scroll = ScrollView(this).apply { addView(bottomBox, ViewGroup.LayoutParams(match, wrap)) }
+        val scroll = ScrollView(this).apply {
+            addView(bottomBox, ViewGroup.LayoutParams(match, wrap))
+        }
         root.addView(scroll, LinearLayout.LayoutParams(match, 0, 1.3f))
-
         setContentView(root)
 
         val listener = object : AdapterView.OnItemSelectedListener {
-            override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) = applyFilters()
+            override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
+                if (!suppress) applyFilters()
+            }
             override fun onNothingSelected(parent: AdapterView<*>?) {}
         }
         spProject.onItemSelectedListener = listener
         spManufacturer.onItemSelectedListener = listener
         spReceived.onItemSelectedListener = listener
         spPayment.onItemSelectedListener = listener
+        spDelivery.onItemSelectedListener = listener
         cbPartial.setOnCheckedChangeListener { _, _ -> applyFilters() }
-        etDelivery.addTextChangedListener(object : TextWatcher {
-            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
-            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
-            override fun afterTextChanged(s: Editable?) { applyFilters() }
-        })
+
         btnReset.setOnClickListener {
+            suppress = true
             spProject.setSelection(0); spManufacturer.setSelection(0)
-            spReceived.setSelection(0); spPayment.setSelection(0)
+            spReceived.setSelection(0); spPayment.setSelection(0); spDelivery.setSelection(0)
             cbPartial.isChecked = false
-            etDelivery.setText("")
+            suppress = false
             applyFilters()
         }
+
         batchList.onItemClickListener = AdapterView.OnItemClickListener { _, _, position, _ ->
             batchList.setItemChecked(position, true)
             shownBatches.getOrNull(position)?.let { showBatch(it) }
         }
 
         if (!db.isDatabaseReady()) {
-            setupSpinners(listOf("Все"), listOf("Все"))
-            tvHeader.text = "База загружается... Если данные не появились, вернитесь на главный экран и дождитесь синхронизации."
+            setupSpinners(listOf("Все"), listOf("Все"), listOf("Все"))
+            tvHeader.text = "База загружается... Вернитесь на главный экран и дождитесь синхронизации."
+            tvTotal.text = ""
             return
         }
-        setupSpinners(db.getDistinctProjects(), db.getDistinctManufacturers())
+        setupSpinners(db.getDistinctProjects(), db.getDistinctManufacturers(),
+            db.getDistinctDeliveryNumbers())
         allBatches = db.getOrderBatches()
         applyFilters()
     }
 
     override fun onResume() {
         super.onResume()
-        getSharedPreferences("app_settings", MODE_PRIVATE).registerOnSharedPreferenceChangeListener(syncListener)
+        getSharedPreferences("app_settings", MODE_PRIVATE)
+            .registerOnSharedPreferenceChangeListener(syncListener)
     }
 
     override fun onPause() {
-        getSharedPreferences("app_settings", MODE_PRIVATE).unregisterOnSharedPreferenceChangeListener(syncListener)
+        getSharedPreferences("app_settings", MODE_PRIVATE)
+            .unregisterOnSharedPreferenceChangeListener(syncListener)
         super.onPause()
     }
 
     private fun reloadAfterSync() {
         if (!db.isDatabaseReady()) return
-        setupSpinners(db.getDistinctProjects(), db.getDistinctManufacturers())
+        setupSpinners(db.getDistinctProjects(), db.getDistinctManufacturers(),
+            db.getDistinctDeliveryNumbers())
         allBatches = db.getOrderBatches()
         applyFilters()
     }
 
-    private fun setupSpinners(projects: List<String>, manufacturers: List<String>) {
-        fun ad(items: List<String>) = ArrayAdapter(this, android.R.layout.simple_spinner_item, items).also {
-            it.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
-        }
+    private fun setupSpinners(projects: List<String>, manufacturers: List<String>, deliveries: List<String>) {
+        fun ad(items: List<String>) =
+            ArrayAdapter(this, android.R.layout.simple_spinner_item, items).also {
+                it.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
+            }
+        suppress = true
         spProject.adapter = ad(projects)
         spManufacturer.adapter = ad(manufacturers)
         spReceived.adapter = ad(listOf("Все", "Получено", "Не получено"))
         spPayment.adapter = ad(listOf("Все", "Есть дата", "Нет даты"))
+        spDelivery.adapter = ad(deliveries)
+        suppress = false
     }
 
     private fun batchColor(b: DatabaseHelper.OrderBatch?): Int {
@@ -170,13 +199,16 @@ class OrdersActivity : AppCompatActivity() {
     private fun fmtQty(v: Double): String =
         if (v == v.toLong().toDouble()) v.toLong().toString() else v.toString()
 
+    private fun fmtMoney(v: Double): String = String.format("%,.2f", v).replace(',', ' ')
+
     private fun applyFilters() {
         val proj = spProject.selectedItem?.toString()?.takeIf { it != "Все" }
         val man = spManufacturer.selectedItem?.toString()?.takeIf { it != "Все" }
         val recSel = spReceived.selectedItem?.toString()
         val paySel = spPayment.selectedItem?.toString()
-        val dn = etDelivery.text.toString().trim()
+        val dn = spDelivery.selectedItem?.toString()?.takeIf { it != "Все" }
         val partialOnly = cbPartial.isChecked
+
         shownBatches = allBatches.filter { b ->
             val projOk = proj == null || b.project == proj
             val manOk = man == null || b.manufacturer == man
@@ -190,10 +222,11 @@ class OrdersActivity : AppCompatActivity() {
                 "Нет даты" -> b.paymentDate.isBlank()
                 else -> true
             }
-            val dnOk = dn.isEmpty() || b.deliveryNumber.contains(dn, ignoreCase = true)
+            val dnOk = dn == null || b.deliveryNumber == dn
             val partOk = !partialOnly || b.partialReceived
             projOk && manOk && recOk && payOk && dnOk && partOk
         }
+
         batchAdapter.clear()
         batchAdapter.addAll(shownBatches.map { b ->
             val m = when { b.received -> "✅"; b.partialReceived -> "🟨"; else -> "⬜" }
@@ -202,6 +235,7 @@ class OrdersActivity : AppCompatActivity() {
         })
         batchAdapter.notifyDataSetChanged()
         tvHeader.text = "Найдено заказов: ${shownBatches.size}. Выберите заказ в списке выше."
+        tvTotal.text = ""
         itemsBox.removeAllViews()
         tvItemDetail.text = ""
         selectedItemView = null
@@ -224,11 +258,16 @@ class OrdersActivity : AppCompatActivity() {
             if (b.shipDate.isNotEmpty()) append("Отгружен: ${b.shipDate}\n")
             if (b.tracking.isNotEmpty()) append("Трек: ${b.tracking}\n")
         }
+
+        // ИТОГ ЗАКАЗА: Σ(кол-во × цена) по валютам + в рублях
+        tvTotal.text = "ИТОГО ЗАКАЗА №${b.label}\n${db.orderTotal(b.batchId)}"
+
         itemsBox.removeAllViews()
         tvItemDetail.text = ""
         selectedItemView = null
         val dp = { v: Int -> (resources.displayMetrics.density * v).toInt() }
         val items = db.getOrderItems(b.batchId)
+
         for (item in items) {
             val q = item.quantity.toDouble()
             val r = item.qtyReceived
@@ -238,8 +277,10 @@ class OrdersActivity : AppCompatActivity() {
                 else -> 0x00000000
             }
             val baseText = "${item.id} · ${item.article} · ${item.name}\n" +
-                "кол-во ${item.quantity} · получено ${fmtQty(r)} · остаток ${fmtQty(item.rest)} · ${item.price} ${item.currency}" +
+                "кол-во ${item.quantity} · получено ${fmtQty(r)} · остаток ${fmtQty(item.rest)}\n" +
+                "${item.price} ${item.currency} · сумма ${fmtMoney(item.amount)} ${item.currency}" +
                 (if (item.itemStatus.isNotEmpty()) " · ${item.itemStatus}" else "")
+
             val tv = TextView(this).apply {
                 text = baseText
                 tag = baseText
@@ -261,16 +302,18 @@ class OrdersActivity : AppCompatActivity() {
                         append("Остаток: ${fmtQty(item.rest)}\n")
                         append("Срок поставки: ${item.deliveryTerm} ${item.deliveryUnit}\n")
                         append("Цена: ${item.price} ${item.currency}\n")
-                        val total = item.quantity * db.parseNum(item.price)
-                        append("Сумма: ${"%.2f".format(total)} ${item.currency}\n")
+                        append("Сумма: ${fmtMoney(item.amount)} ${item.currency}\n")
                         append("Производитель: ${item.manufacturer}\nПодпроект: ${item.subproject}\nКД: ${item.kd}\n")
                         append("Получено: ${if (item.received) "✓" else "—"} ${item.receiptDate}\n")
                         append("Примечание: ${item.note}")
                     }
                 }
             }
-            itemsBox.addView(tv, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+            itemsBox.addView(tv, LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
         }
         if (items.isEmpty()) tvItemDetail.text = "В этом заказе нет позиций"
     }
-                   }
+
+    override fun onDestroy() { super.onDestroy(); try { db.close() } catch (e: Exception) {} }
+}

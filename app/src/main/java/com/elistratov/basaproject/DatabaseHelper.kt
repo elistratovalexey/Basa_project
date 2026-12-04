@@ -745,6 +745,59 @@ class DatabaseHelper(private val context: Context) : SQLiteOpenHelper(context, "
         return d.before(today)
     }
 
+
+    /** Тема и тело письма по работе План-Факта (как в Windows). */
+    fun pfReport(project: String, number: Int): Pair<String, String>? {
+        val pid = projectId(project) ?: return null
+        val cols = listOf("subproject", "responsible", "start_plan", "start_fact", "duration_qty",
+            "duration_unit", "end_plan", "end_fact", "comment", "progress", "is_blocked",
+            "delay_reason", "cost_weight", "link_order_batch", "link_spec_id", "remind_date", "notify_days")
+            .filter { columnExists("plan_fact", it) }
+        val extra = cols.joinToString("") { ", $it" }
+        var res: Pair<String, String>? = null
+        rows("SELECT id, number, name, work_type, status$extra FROM plan_fact WHERE project_id=? AND number=?",
+             arrayOf(pid.toString(), number.toString())) { c ->
+            val name = c.s("name"); val sp = c.s("start_plan"); val ep = c.s("end_plan")
+            val subject = "$project · $name · план ${sp.ifEmpty { "—" }} — ${ep.ifEmpty { "—" }}"
+            val dur = "${fmtMoney(c.d("duration_qty"))} ${c.s("duration_unit")}".trim()
+            val link = when {
+                c.i("link_order_batch") > 0 -> "Заказ №${c.i("link_order_batch")}"
+                c.i("link_spec_id") > 0 -> "Счёт №${c.i("link_spec_id")} (ЗАКУПКИ РОССИЯ)"
+                else -> "—"
+            }
+            val body = buildString {
+                append("Проект: $project\nРабота №${c.i("number")}: $name\n\n")
+                append("=== Сроки ===\n")
+                append("Начало план:       ${sp.ifEmpty { "—" }}\n")
+                append("Начало факт:       ${c.s("start_fact").ifEmpty { "—" }}\n")
+                append("Выполнение:        ${dur.ifEmpty { "—" }}\n")
+                append("Окончание план:    ${ep.ifEmpty { "—" }}\n")
+                append("Окончание факт:    ${c.s("end_fact").ifEmpty { "—" }}\n")
+                append("Дата напоминания:  ${c.s("remind_date").ifEmpty { "—" }}\n\n")
+                append("=== Состояние ===\n")
+                append("Подпроект:         ${c.s("subproject").ifEmpty { "—" }}\n")
+                append("Тип работ:         ${c.s("work_type").ifEmpty { "—" }}\n")
+                append("Ответственный:     ${c.s("responsible").ifEmpty { "—" }}\n")
+                append("Статус:            ${c.s("status")}\n")
+                append("Выполнение, %:     ${c.i("progress")}\n")
+                append("Заблокирована:     ${if (c.i("is_blocked") == 1) "да" else "нет"}\n")
+                append("Причина задержки:  ${c.s("delay_reason").ifEmpty { "—" }}\n\n")
+                append("=== Прочее ===\n")
+                append("Стоимость (вес):   ${fmtMoney(c.d("cost_weight"))} ₽\n")
+                append("Связь:             $link\n")
+                append("Уведомлять за, дн: ${c.i("notify_days").let { if (it > 0) it else 3 }}\n\n")
+                append("Комментарии:\n${c.s("comment").ifEmpty { "—" }}\n\n---\n")
+                append("Письмо сформировано приложением «Управление проектами» (Android).")
+            }
+            res = Pair(subject, body)
+        }
+        return res
+    }
+
+    /** Номер работы из заголовка записи План-Факта: «★ №13 · …». */
+    fun pfNumberFromTitle(title: String): Int? =
+        Regex("№(\\d+)").find(title)?.groupValues?.get(1)?.toIntOrNull()
+
     fun getDistinctProjects(): List<String> = distinctValues("project_name")
     fun getDistinctManufacturers(): List<String> = distinctValues("manufacturer")
     fun getDistinctDeliveryNumbers(): List<String> = distinctValues("delivery_number")

@@ -29,6 +29,7 @@ class DataTabFragment : Fragment() {
     private var records: List<DatabaseHelper.TabRecord> = emptyList()
     private var tab: String = ""
     private var suppressSpinner = false
+    private var btnMail: android.widget.Button? = null
     private val prefs by lazy { requireContext().getSharedPreferences("app_settings", Context.MODE_PRIVATE) }
 
     private val syncListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
@@ -71,10 +72,29 @@ class DataTabFragment : Fragment() {
         root.addView(listView, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
         root.addView(View(ctx).apply { setBackgroundColor(0xFFCCCCCC.toInt()) }, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(1)))
         root.addView(scroll, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
+        if (tab == "plan_fact") {
+            val b = android.widget.Button(ctx).apply { text = "📧 Письмо по выбранной работе"; visibility = View.GONE }
+            b.setOnClickListener {
+                val pos = listView.checkedItemPosition
+                val rec = records.getOrNull(pos) ?: return@setOnClickListener
+                val num = db.pfNumberFromTitle(rec.title) ?: return@setOnClickListener
+                val proj = spinner.selectedItem?.toString()?.takeIf { it != ALL }
+                    ?: Regex("Проект: (.+)").find(rec.details)?.groupValues?.get(1)?.trim()
+                if (proj.isNullOrEmpty()) {
+                    android.widget.Toast.makeText(ctx, "Выберите проект в списке сверху", android.widget.Toast.LENGTH_LONG).show()
+                    return@setOnClickListener
+                }
+                SendMailActivity.start(ctx, proj, num)
+            }
+            btnMail = b
+            root.addView(b, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+        }
 
         listView.onItemClickListener = AdapterView.OnItemClickListener { _, _, position, _ ->
             listView.setItemChecked(position, true)
             details.text = records.getOrNull(position)?.details ?: ""
+            btnMail?.visibility = if (tab == "plan_fact" &&
+                db.pfNumberFromTitle(records.getOrNull(position)?.title ?: "") != null) View.VISIBLE else View.GONE
         }
         spinner.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
             override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {

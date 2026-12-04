@@ -31,5 +31,6 @@
             android:grantUriPermissions="true">
             <meta-data android:name="android.support.FILE_PROVIDER_PATHS" android:resource="@xml/apk_paths"/>
         </provider>
+        <activity android:name=".SendMailActivity" android:exported="false" />
     </application>
 </manifest>
