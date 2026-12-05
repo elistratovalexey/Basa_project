@@ -858,11 +858,11 @@ class DatabaseHelper(private val context: Context) : SQLiteOpenHelper(context, "
             }
             val sb = StringBuilder()
             var n = 0
-            for (it in items) {
-                val kit = kits.firstOrNull { artKey(it.base) == artKey(it.article) } ?: continue
+            for (item in items) {
+                val kit = kits.firstOrNull { k -> artKey(k.base) == artKey(item.article) } ?: continue
                 for (part in parts[kit.id] ?: emptyList()) {
                     if (part.optional) continue
-                    val need = part.per * it.quantity
+                    val need = part.per * item.quantity
                     val k = artKey(part.article)
                     val got = if (k.isNotEmpty()) have[k] ?: 0.0
                               else items.filter { x -> part.name.isNotEmpty() &&
@@ -871,7 +871,7 @@ class DatabaseHelper(private val context: Context) : SQLiteOpenHelper(context, "
                         n++
                         sb.append("\n• ${part.article.ifEmpty { part.name }} — нужно ${fmtMoney(need)} " +
                                   "${part.unit}, есть ${fmtMoney(got)} → не хватает ${fmtMoney(need - got)}" +
-                                  "\n  комплект «${kit.name}» к ${it.article}")
+                                  "\n  комплект «${kit.name}» к ${item.article}")
                     }
                 }
             }
