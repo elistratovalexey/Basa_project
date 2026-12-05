@@ -17,7 +17,6 @@ import androidx.core.content.FileProvider
 import androidx.fragment.app.Fragment
 import com.elistratov.basaproject.databinding.ActivityMainBinding
 import com.google.android.material.tabs.TabLayout
-tabMode = com.google.android.material.tabs.TabLayout.MODE_SCROLLABLE
 import com.google.android.material.tabs.TabLayoutMediator
 import java.io.File
 
