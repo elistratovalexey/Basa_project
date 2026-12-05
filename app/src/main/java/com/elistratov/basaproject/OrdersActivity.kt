@@ -260,7 +260,15 @@ class OrdersActivity : AppCompatActivity() {
         }
 
         // ИТОГ ЗАКАЗА: Σ(кол-во × цена) по валютам + в рублях
-        tvTotal.text = "ИТОГО ЗАКАЗА №${b.label}\n${db.orderTotal(b.batchId)}"
+        var totalTxt = "ИТОГО ЗАКАЗА №${b.label}\n${db.orderTotal(b.batchId)}"
+        try {
+            val miss = db.bomMissing(b.project).filter { it.title.contains("Заказ №${b.batchId} ") }
+            if (miss.isNotEmpty()) {
+                totalTxt += "\n⚠ НЕКОМПЛЕКТ — см. вкладку «Комплекты»"
+                tvTotal.setBackgroundColor(0xFFF4CCCC.toInt())
+            } else tvTotal.setBackgroundColor(0xFFE8F0FE.toInt())
+        } catch (e: Exception) { }
+        tvTotal.text = totalTxt
 
         itemsBox.removeAllViews()
         tvItemDetail.text = ""

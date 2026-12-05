@@ -156,6 +156,9 @@ class DatabaseHelper(private val context: Context) : SQLiteOpenHelper(context, "
             "plan_fact" -> planFact(project)
             "budget" -> budget(project)
             "price_history" -> priceHistory(project)
+            "bom" -> bomMissing(project)
+            "duplicates" -> orderDuplicates(project)
+            "supplier_rating" -> supplierRating(project)
             else -> emptyList()
         }
         val q = search.trim().lowercase()
@@ -811,6 +814,209 @@ class DatabaseHelper(private val context: Context) : SQLiteOpenHelper(context, "
     /** Номер работы из заголовка записи План-Факта: «★ №13 · …». */
     fun pfNumberFromTitle(title: String): Int? =
         Regex("№(\\d+)").find(title)?.groupValues?.get(1)?.toIntOrNull()
+
+
+    // ================= КОМПЛЕКТЫ / ДУБЛИ / РЕЙТИНГ =================
+    private fun artKey(s: String?): String =
+        (s ?: "").uppercase().replace(Regex("[\\s\\-./_]"), "")
+
+    /** Недостающие элементы комплектов по заказам проекта. */
+    fun bomMissing(project: String?): List<TabRecord> {
+        val out = mutableListOf<TabRecord>()
+        if (!isDatabaseReady() || !tableExists("bom_kits") || !tableExists("bom_items")) {
+            return listOf(TabRecord("Комплекты не заданы",
+                "Справочник BOM заполняется в Windows: ЗАКАЗЫ → «Комплекты (BOM)».\n" +
+                "После заполнения синхронизируйте базу."))
+        }
+        data class Kit(val id: Int, val name: String, val base: String)
+        data class Part(val article: String, val name: String, val per: Double,
+                        val unit: String, val optional: Boolean)
+        val kits = mutableListOf<Kit>()
+        rows("SELECT id, name, base_article FROM bom_kits") { c ->
+            kits.add(Kit(c.i("id"), c.s("name"), c.s("base_article")))
+        }
+        val parts = HashMap<Int, MutableList<Part>>()
+        rows("SELECT kit_id, article, name, qty_per, unit, is_optional FROM bom_items") { c ->
+            parts.getOrPut(c.i("kit_id")) { mutableListOf() }
+                .add(Part(c.s("article"), c.s("name"), c.d("qty_per"),
+                          c.s("unit").ifEmpty { "шт" }, c.i("is_optional") == 1))
+        }
+        val where = if (project != null) "WHERE project_name=?" else ""
+        val args = if (project != null) arrayOf(project) else emptyArray()
+        val batches = mutableListOf<Pair<Int, String>>()
+        rows("SELECT order_batch_id AS bid, MAX(project_name) AS proj, MAX(supplier) AS sup " +
+             "FROM orders $where GROUP BY order_batch_id", args) { c ->
+            batches.add(c.i("bid") to "${c.s("proj")} · ${c.s("sup")}")
+        }
+        var totalMissing = 0
+        for ((bid, label) in batches) {
+            val items = getOrderItems(bid)
+            val have = HashMap<String, Double>()
+            for (it in items) {
+                val k = artKey(it.article)
+                if (k.isNotEmpty()) have[k] = (have[k] ?: 0.0) + it.quantity
+            }
+            val sb = StringBuilder()
+            var n = 0
+            for (it in items) {
+                val kit = kits.firstOrNull { artKey(it.base) == artKey(it.article) } ?: continue
+                for (part in parts[kit.id] ?: emptyList()) {
+                    if (part.optional) continue
+                    val need = part.per * it.quantity
+                    val k = artKey(part.article)
+                    val got = if (k.isNotEmpty()) have[k] ?: 0.0
+                              else items.filter { x -> part.name.isNotEmpty() &&
+                                   x.name.contains(part.name, true) }.sumOf { x -> x.quantity.toDouble() }
+                    if (got + 1e-9 < need) {
+                        n++
+                        sb.append("\n• ${part.article.ifEmpty { part.name }} — нужно ${fmtMoney(need)} " +
+                                  "${part.unit}, есть ${fmtMoney(got)} → не хватает ${fmtMoney(need - got)}" +
+                                  "\n  комплект «${kit.name}» к ${it.article}")
+                    }
+                }
+            }
+            if (n > 0) {
+                totalMissing += n
+                out.add(TabRecord("⚠ Заказ №$bid · $label · не хватает $n",
+                    "Заказ №$bid\n$label\n\nНЕ ХВАТАЕТ:$sb", 0xFFF4CCCCL))
+            }
+        }
+        if (out.isEmpty()) out.add(TabRecord("✓ Комплектность в порядке",
+            "По всем заказам обязательные элементы комплектов на месте."))
+        else out.add(0, TabRecord("⚠ Всего недостающих позиций: $totalMissing",
+            "Заказов с некомплектом: ${out.size}\n\nДобавить недостающее можно в Windows: " +
+            "ЗАКАЗЫ → «Комплектность» → «Добавить недостающие позиции».", 0xFFF4CCCCL))
+        return out
+    }
+
+    /** Артикулы, заказанные в двух и более заказах проекта. */
+    fun orderDuplicates(project: String?): List<TabRecord> {
+        val out = mutableListOf<TabRecord>()
+        if (!isDatabaseReady()) return out
+        data class Row(val bid: Int, val proj: String, val art: String, val name: String,
+                       val qty: Int, val date: String, val sup: String, val rec: Boolean)
+        val groups = LinkedHashMap<String, MutableList<Row>>()
+        val where = if (project != null) "WHERE project_name=?" else ""
+        val args = if (project != null) arrayOf(project) else emptyArray()
+        rows("SELECT order_batch_id AS bid, project_name AS proj, article, name, quantity, " +
+             "order_date, supplier, received FROM orders $where", args) { c ->
+            val art = c.s("article"); val k = artKey(art)
+            if (k.isEmpty()) return@rows
+            groups.getOrPut("${c.s("proj")}|$k") { mutableListOf() }
+                .add(Row(c.i("bid"), c.s("proj"), art, c.s("name"), c.i("quantity"),
+                         c.s("order_date"), c.s("supplier"), c.i("received") == 1))
+        }
+        for ((_, list) in groups) {
+            val batches = list.map { it.bid }.distinct()
+            if (batches.size < 2) continue
+            val sb = StringBuilder()
+            sb.append("Проект: ${list[0].proj}\nАртикул: ${list[0].art}\n")
+            sb.append("Наименование: ${list[0].name}\n")
+            sb.append("Заказов: ${batches.size} · всего ${list.sumOf { it.qty }} шт\n\nГде заказан:")
+            for (r in list) sb.append("\n• №${r.bid} ×${r.qty} · ${r.date.ifEmpty { "—" }} · " +
+                                      "${r.sup}${if (r.rec) " · ПОЛУЧЕНО" else ""}")
+            sb.append("\n\nПроверьте, не покупаете ли дважды.")
+            out.add(TabRecord("⚠ ${short(list[0].art, 22)} · ${batches.size} заказа · " +
+                              "${list.sumOf { it.qty }} шт", sb.toString(), 0xFFFFF2CCL))
+        }
+        if (out.isEmpty()) out.add(TabRecord("✓ Дублей нет",
+            "Ни один артикул не заказан в двух разных заказах."))
+        return out
+    }
+
+    /** Рейтинг поставщиков: обещано → факт, %% просрочек, рост цен. */
+    fun supplierRating(project: String?): List<TabRecord> {
+        val out = mutableListOf<TabRecord>()
+        if (!isDatabaseReady()) return out
+        val today = Calendar.getInstance().apply {
+            set(Calendar.HOUR_OF_DAY, 0); set(Calendar.MINUTE, 0)
+            set(Calendar.SECOND, 0); set(Calendar.MILLISECOND, 0)
+        }.time
+        class B { var promised: Date? = null; var fact: Date? = null; var received = false }
+        class G {
+            val batches = HashMap<Int, B>()
+            val delays = mutableListOf<Int>()
+            var late = 0; var openLate = 0
+            val prices = HashMap<String, MutableList<Pair<String, Double>>>()
+        }
+        val groups = LinkedHashMap<String, G>()
+        val hasEta = columnExists("orders", "eta_date")
+        val etaSel = if (hasEta) ", MAX(eta_date) AS eta" else ""
+        val where = if (project != null) "WHERE project_name=?" else ""
+        val args = if (project != null) arrayOf(project) else emptyArray()
+        rows("SELECT order_batch_id AS bid, MAX(supplier) AS sup, MAX(max_delivery_date) AS maxd, " +
+             "MAX(receipt_date) AS rdate, MAX(received) AS rec$etaSel " +
+             "FROM orders $where GROUP BY order_batch_id", args) { c ->
+            val sup = c.s("sup").trim().ifEmpty { "— не указан —" }
+            val g = groups.getOrPut(sup) { G() }
+            val b = g.batches.getOrPut(c.i("bid")) { B() }
+            val promised = parseDate(if (hasEta) c.s("eta").ifEmpty { c.s("maxd") } else c.s("maxd"))
+            val fact = parseDate(c.s("rdate"))
+            if (promised != null) b.promised = promised
+            if (fact != null) b.fact = fact
+            if (c.i("rec") == 1) b.received = true
+        }
+        rows("SELECT supplier, article, price, currency, order_date FROM orders $where", args) { c ->
+            val sup = c.s("supplier").trim().ifEmpty { "— не указан —" }
+            val k = artKey(c.s("article")); val price = parseNum(c.s("price"))
+            if (k.isEmpty() || price <= 0) return@rows
+            val g = groups.getOrPut(sup) { G() }
+            g.prices.getOrPut(k) { mutableListOf() }
+                .add(c.s("order_date") to price * getRate(c.s("currency")))
+        }
+        data class Res(val sup: String, val orders: Int, val closed: Int, val late: Int,
+                       val pct: Double, val med: Int?, val avg: Double?, val worst: Int?,
+                       val open: Int, val grow: Double?, val items: Int)
+        val res = mutableListOf<Res>()
+        for ((sup, g) in groups) {
+            for ((_, b) in g.batches) {
+                val pr = b.promised
+                if (b.received && pr != null && b.fact != null) {
+                    val d = daysBetween(b.fact!!, pr)
+                    g.delays.add(d); if (d > 0) g.late++
+                } else if (!b.received && pr != null && pr.before(today)) g.openLate++
+            }
+            val ds = g.delays.sorted()
+            val growth = mutableListOf<Double>()
+            for ((_, series) in g.prices) {
+                if (series.size < 2) continue
+                val sorted = series.sortedBy { it.first }
+                val first = sorted.first().second; val last = sorted.last().second
+                if (first > 0) growth.add((last - first) / first * 100)
+            }
+            res.add(Res(sup, g.batches.size, ds.size, g.late,
+                if (ds.isNotEmpty()) g.late * 100.0 / ds.size else 0.0,
+                if (ds.isNotEmpty()) ds[ds.size / 2] else null,
+                if (ds.isNotEmpty()) ds.average() else null, ds.maxOrNull(), g.openLate,
+                if (growth.isNotEmpty()) growth.average() else null, growth.size))
+        }
+        res.sortWith(compareByDescending<Res> { it.open }.thenByDescending { it.pct })
+        for (r in res) {
+            val color = when {
+                r.open > 0 || r.pct >= 50 -> 0xFFF4CCCCL
+                r.pct >= 20 || (r.grow ?: 0.0) >= 15 -> 0xFFFFF2CCL
+                r.closed > 0 && r.late == 0 -> 0xFFD9EAD3L
+                else -> 0L
+            }
+            val sb = StringBuilder()
+            sb.append("Поставщик: ${r.sup}\nЗаказов: ${r.orders}\n")
+            sb.append("Закрыто (получено с датами): ${r.closed}\n")
+            sb.append("Просрочено: ${r.late} (${"%.1f".format(r.pct)}%)\n")
+            if (r.med != null) sb.append("Просрочка медиана: ${r.med} дн\n")
+            if (r.avg != null) sb.append("Просрочка средняя: ${"%.1f".format(r.avg)} дн\n")
+            if (r.worst != null) sb.append("Худшая просрочка: ${r.worst} дн\n")
+            sb.append("Открытых просроченных заказов: ${r.open}\n")
+            if (r.grow != null) sb.append("Рост цен: ${"%+.1f".format(r.grow)}% " +
+                                          "(по ${r.items} артикулам)\n")
+            sb.append("\nОбещано — ETA или Max дата поставки; факт — дата получения.")
+            out.add(TabRecord("${r.sup} · просрочек ${"%.0f".format(r.pct)}%" +
+                              (if (r.open > 0) " · ⚠ ${r.open} открытых" else "") +
+                              (if (r.grow != null) " · цены ${"%+.0f".format(r.grow)}%" else ""),
+                sb.toString(), color))
+        }
+        if (out.isEmpty()) out.add(TabRecord("Нет данных", "В базе нет заказов с поставщиками"))
+        return out
+    }
 
     fun getDistinctProjects(): List<String> = distinctValues("project_name")
     fun getDistinctManufacturers(): List<String> = distinctValues("manufacturer")

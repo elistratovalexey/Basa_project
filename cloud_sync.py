@@ -403,6 +403,8 @@ KEY_COLUMNS = {
     "purchase_payments": ["id"],
     "price_history": ["id"],
     "currency_rates": ["date", "code"],
+    "bom_kits": ["base_article"],
+    "bom_items": ["id"],
     "work_types": ["name"],
     "work_statuses": ["name"],
     "plan_fact": ["project_id", "number"],

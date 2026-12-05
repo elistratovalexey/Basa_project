@@ -17,6 +17,7 @@ import androidx.core.content.FileProvider
 import androidx.fragment.app.Fragment
 import com.elistratov.basaproject.databinding.ActivityMainBinding
 import com.google.android.material.tabs.TabLayout
+tabMode = com.google.android.material.tabs.TabLayout.MODE_SCROLLABLE
 import com.google.android.material.tabs.TabLayoutMediator
 import java.io.File
 
@@ -97,6 +98,9 @@ class MainActivity : AppCompatActivity() {
             "План-Факт" to "plan_fact",
             "Бюджет" to "budget",
             "История цен" to "price_history",
+            "Комплекты" to "bom",
+            "Дубли" to "duplicates",
+            "Поставщики" to "supplier_rating",
             "Переписка" to "correspondence",
             "Номенклатура" to "nomenclature",
             "Справочники" to "directories"

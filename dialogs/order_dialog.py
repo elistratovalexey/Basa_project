@@ -236,6 +236,10 @@ class OrderDialog(tk.Toplevel):
         af.pack(fill="x", padx=8, pady=4)
         ttk.Button(af, text="Импорт из файла (Excel/PDF)", command=self.import_from_file).pack(side=tk.LEFT, padx=4)
         ttk.Button(af, text="Рассчитать даты", command=self.calculate_delivery_dates).pack(side=tk.LEFT, padx=4)
+        ttk.Button(af, text="Комплектность", command=self.check_kits).pack(side=tk.LEFT, padx=4)
+        ttk.Button(af, text="Дубли артикулов", command=self.show_duplicates).pack(side=tk.LEFT, padx=4)
+        ttk.Button(af, text="Комплекты (BOM)", command=self.open_bom).pack(side=tk.LEFT, padx=4)
+        ttk.Button(af, text="Рейтинг поставщиков", command=self.open_rating).pack(side=tk.LEFT, padx=4)
         ttk.Button(af, text="Статус / ETA", command=self.edit_status).pack(side=tk.LEFT, padx=4)
         ttk.Button(af, text="Заполнить статусы", command=self.fill_item_statuses).pack(side=tk.LEFT, padx=4)
         ttk.Button(af, text="Получено ВСЁ", command=self.receive_all_items).pack(side=tk.LEFT, padx=4)
@@ -1147,6 +1151,8 @@ class OrderDialog(tk.Toplevel):
 
     def _commit_item(self, row, idx, field, value):
         item_id = self.tree_items.item(row)['values'][0]
+        if field == "article":
+            self._warn_duplicate(str(value).strip(), self.current_batch_id)
         if field == "qty_received" and hasattr(self.db_manager, "receive_order_item"):
             self.db_manager.receive_order_item(item_id, value, datetime.now().strftime("%d.%m.%Y"))
         else:
@@ -1319,6 +1325,110 @@ class OrderDialog(tk.Toplevel):
                 self.lbl_autosave.config(text="")
             except Exception:
                 pass
+
+    # ================= КОМПЛЕКТЫ / ДУБЛИ / РЕЙТИНГ =================
+    def open_bom(self):
+        try:
+            from dialogs.bom_kits_dialog import BomKitsDialog
+        except ImportError as e:
+            messagebox.showerror("Комплекты", f"Модуль недоступен:\n{e}", parent=self)
+            return
+        dlg = BomKitsDialog(self, self.db_manager)
+        self.wait_window(dlg)
+        if self.current_batch_id:
+            self.load_items(self.current_batch_id)
+
+    def open_rating(self):
+        try:
+            from dialogs.supplier_rating_dialog import SupplierRatingDialog
+        except ImportError as e:
+            messagebox.showerror("Рейтинг", f"Модуль недоступен:\n{e}", parent=self)
+            return
+        SupplierRatingDialog(self, self.db_manager, self.project_name or None)
+
+    def check_kits(self):
+        if self.current_batch_id is None:
+            messagebox.showwarning("Внимание", "Выберите заказ!", parent=self)
+            return
+        if not hasattr(self.db_manager, "check_order_completeness"):
+            messagebox.showerror("Комплекты", "Обновите database.py (блок BOM)", parent=self)
+            return
+        miss = self.db_manager.check_order_completeness(self.current_batch_id)
+        if not miss:
+            messagebox.showinfo("Комплектность",
+                                "Комплектность в порядке — все обязательные элементы на месте.",
+                                parent=self)
+            return
+        lines = []
+        for m in miss:
+            lines.append(f"• {m['article'] or m['name']} — нужно {m['need']:g} "
+                         f"{m['unit']}, есть {m['have']:g} → не хватает {m['short']:g} "
+                         f"(комплект «{m['kit']}» к {m['base_article']})")
+        txt = "В заказе не хватает:\n\n" + "\n".join(lines)
+        if messagebox.askyesno("Некомплект", txt + "\n\nДобавить недостающие позиции в заказ?",
+                               parent=self):
+            n = self.db_manager.add_missing_kit_items(self.current_batch_id)
+            self.load_items(self.current_batch_id)
+            self._log(f"Заказ {self.current_batch_id}: добавлено по комплектам {n} позиций")
+            messagebox.showinfo("Готово", f"Добавлено позиций: {n}\nЗаполните цены и сроки.",
+                                parent=self)
+
+    def show_duplicates(self):
+        if not hasattr(self.db_manager, "project_duplicates"):
+            messagebox.showerror("Дубли", "Обновите database.py (блок BOM)", parent=self)
+            return
+        dups = self.db_manager.project_duplicates(self.project_name or None)
+        win = tk.Toplevel(self)
+        win.title("Дубли артикулов" + (f" · {self.project_name}" if self.project_name else ""))
+        win.geometry("1000x560")
+        win.transient(self)
+        ttk.Label(win, padding=(10, 8), foreground="#0a58ca",
+                  text=f"Артикулов, заказанных в 2+ заказах: {len(dups)}"
+                  ).pack(fill="x")
+        f = ttk.Frame(win, padding=(10, 0))
+        f.pack(fill="both", expand=True)
+        tv = ttk.Treeview(f, columns=("art", "name", "batches", "total", "where"),
+                          show="headings", height=18)
+        for c, t, w in (("art", "Артикул", 160), ("name", "Наименование", 260),
+                        ("batches", "Заказов", 70), ("total", "Всего кол-во", 90),
+                        ("where", "Где заказан", 330)):
+            tv.heading(c, text=t)
+            tv.column(c, width=w, anchor="w" if c in ("art", "name", "where") else "center")
+        vs = ttk.Scrollbar(f, orient=tk.VERTICAL, command=tv.yview)
+        tv.configure(yscroll=vs.set)
+        tv.pack(side=tk.LEFT, fill="both", expand=True)
+        vs.pack(side=tk.RIGHT, fill="y")
+        tv.tag_configure("dup", background="#fff3cd")
+        for d in dups:
+            where = "; ".join(f'№{r["order_batch_id"]} ×{r["quantity"]} '
+                              f'({r["order_date"] or "—"}{" получено" if r["received"] else ""})'
+                              for r in d["rows"])
+            tv.insert("", tk.END, tags=("dup",),
+                      values=(d["article"], d["name"], len(d["batches"]), f'{d["total"]:g}', where))
+        if not dups:
+            tv.insert("", tk.END, values=("— дублей нет —", "", "", "", ""))
+        ttk.Button(win, text="Закрыть", command=win.destroy).pack(pady=8)
+        win.grab_set()
+
+    def _warn_duplicate(self, article, exclude_batch=None):
+        """Предупреждение при вводе артикула, уже заказанного в проекте."""
+        if not article or not hasattr(self.db_manager, "find_article_duplicates"):
+            return
+        try:
+            rows = self.db_manager.find_article_duplicates(
+                self.project_name or "", article, exclude_batch)
+        except Exception:
+            return
+        if not rows:
+            return
+        where = "\n".join(f'• заказ №{r["order_batch_id"]} · {r["quantity"]} шт · '
+                          f'{r["order_date"] or "—"} · {r["supplier"] or "—"}'
+                          f'{" · ПОЛУЧЕНО" if r["received"] else ""}' for r in rows[:8])
+        messagebox.showwarning(
+            "Артикул уже заказан",
+            f"{article}\n\nЭтот артикул уже есть в других заказах проекта "
+            f"{self.project_name}:\n{where}\n\nПроверьте, не покупаете ли дважды.",
+            parent=self)
 
     def calculate_delivery_dates(self):
         self._set_topmost(True)
@@ -1641,6 +1751,13 @@ class OrderDialog(tk.Toplevel):
         else:
             txt += "   ·   суммы не заполнены"
             self.lbl_order_total.config(foreground="gray")
+        try:
+            miss = self.db_manager.check_order_completeness(self.current_batch_id)
+            if miss:
+                txt += f"   ·   ⚠ НЕКОМПЛЕКТ: {len(miss)} поз. (кнопка «Комплектность»)"
+                self.lbl_order_total.config(foreground="#b02a37")
+        except Exception:
+            pass
         self.lbl_order_total.config(text=txt)
 
     def load_items(self, batch_id):
@@ -1807,6 +1924,7 @@ class OrderDialog(tk.Toplevel):
         item_id = self.current_item_id
         qty = int(_f(self.entry_item_quantity.get()))
         rec = _f(self.entry_item_qty_received.get())
+        self._warn_duplicate(self.entry_item_article.get().strip(), self.current_batch_id)
         self.db_manager.update_order_item(item_id, {
             'article': self.entry_item_article.get(),
             'name': self.entry_item_name.get(),

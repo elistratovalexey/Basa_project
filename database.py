@@ -63,6 +63,292 @@ def sync_purchase_payment_flags(self, project_name=None):
 
 
 class DatabaseManager:
+    # ================= КОМПЛЕКТЫ (BOM), ДУБЛИ, РЕЙТИНГ =================
+    def _ensure_bom_tables(self):
+        c = self.conn.cursor()
+        c.execute("""CREATE TABLE IF NOT EXISTS bom_kits (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL,
+            base_article TEXT UNIQUE NOT NULL,
+            note TEXT DEFAULT '')""")
+        c.execute("""CREATE TABLE IF NOT EXISTS bom_items (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            kit_id INTEGER NOT NULL,
+            article TEXT DEFAULT '',
+            name TEXT DEFAULT '',
+            qty_per REAL DEFAULT 1,
+            unit TEXT DEFAULT 'шт',
+            is_optional INTEGER DEFAULT 0)""")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_bom_items ON bom_items(kit_id)")
+        self.conn.commit()
+
+    @staticmethod
+    def _art_key(s):
+        """Ключ артикула: без регистра, пробелов и разделителей."""
+        return re.sub(r"[\s\-./_]", "", str(s or "")).upper()
+
+    # ---------- справочник комплектов ----------
+    def get_bom_kits(self):
+        self._ensure_bom_tables()
+        return self.conn.execute("SELECT * FROM bom_kits ORDER BY name").fetchall()
+
+    def add_bom_kit(self, name, base_article, note=""):
+        name = (name or "").strip(); base = (base_article or "").strip()
+        if not name or not base:
+            return False, "Нужны название комплекта и базовый артикул"
+        self._ensure_bom_tables()
+        try:
+            self.conn.execute("INSERT INTO bom_kits (name, base_article, note) VALUES (?,?,?)",
+                              (name, base, note))
+            self.conn.commit()
+            return True, ""
+        except sqlite3.IntegrityError:
+            return False, "Комплект для этого артикула уже есть"
+
+    def update_bom_kit(self, kid, name, base_article, note=""):
+        try:
+            self.conn.execute("UPDATE bom_kits SET name=?, base_article=?, note=? WHERE id=?",
+                              ((name or "").strip(), (base_article or "").strip(), note, kid))
+            self.conn.commit()
+            return True, ""
+        except sqlite3.IntegrityError:
+            return False, "Базовый артикул занят другим комплектом"
+
+    def delete_bom_kit(self, kid):
+        with self.conn:
+            self.conn.execute("DELETE FROM bom_items WHERE kit_id=?", (kid,))
+            self.conn.execute("DELETE FROM bom_kits WHERE id=?", (kid,))
+
+    def get_bom_items(self, kid):
+        self._ensure_bom_tables()
+        return self.conn.execute("SELECT * FROM bom_items WHERE kit_id=? ORDER BY id", (kid,)).fetchall()
+
+    def add_bom_item(self, kid, article, name, qty_per=1, unit="шт", is_optional=0):
+        self._ensure_bom_tables()
+        if not (article or "").strip() and not (name or "").strip():
+            return False
+        self.conn.execute("""INSERT INTO bom_items (kit_id, article, name, qty_per, unit, is_optional)
+                             VALUES (?,?,?,?,?,?)""",
+                          (kid, (article or "").strip(), (name or "").strip(),
+                           float(qty_per or 1), unit or "шт", 1 if is_optional else 0))
+        self.conn.commit()
+        return True
+
+    def update_bom_item(self, iid, article, name, qty_per, unit, is_optional=0):
+        self.conn.execute("""UPDATE bom_items SET article=?, name=?, qty_per=?, unit=?, is_optional=?
+                             WHERE id=?""",
+                          ((article or "").strip(), (name or "").strip(), float(qty_per or 1),
+                           unit or "шт", 1 if is_optional else 0, iid))
+        self.conn.commit()
+
+    def delete_bom_item(self, iid):
+        self.conn.execute("DELETE FROM bom_items WHERE id=?", (iid,))
+        self.conn.commit()
+
+    def find_kit_by_article(self, article):
+        self._ensure_bom_tables()
+        key = self._art_key(article)
+        if not key:
+            return None
+        for r in self.conn.execute("SELECT * FROM bom_kits").fetchall():
+            if self._art_key(r["base_article"]) == key:
+                return dict(r)
+        return None
+
+    # ---------- комплектность заказа ----------
+    def check_order_completeness(self, batch_id):
+        """Что не доложено: обязательные элементы комплектов и их количество."""
+        self._ensure_bom_tables()
+        items = [dict(r) for r in self.get_order_items(batch_id)]
+        have = {}
+        for it in items:
+            k = self._art_key(it.get("article"))
+            if k:
+                have[k] = have.get(k, 0.0) + self._n(it.get("quantity"))
+        missing = []
+        for it in items:
+            kit = self.find_kit_by_article(it.get("article"))
+            if not kit:
+                continue
+            base_qty = self._n(it.get("quantity"))
+            for part in self.get_bom_items(kit["id"]):
+                if part["is_optional"]:
+                    continue
+                need = self._n(part["qty_per"]) * base_qty
+                key = self._art_key(part["article"])
+                got = have.get(key, 0.0) if key else 0.0
+                if not key:
+                    nm = (part["name"] or "").strip().lower()
+                    got = sum(self._n(x.get("quantity")) for x in items
+                              if nm and nm in (x.get("name") or "").strip().lower())
+                if got + 1e-9 < need:
+                    missing.append({
+                        "kit": kit["name"], "base_article": it.get("article"),
+                        "base_qty": base_qty, "article": part["article"],
+                        "name": part["name"], "need": need, "have": got,
+                        "short": need - got, "unit": part["unit"] or "шт"})
+        return missing
+
+    def add_missing_kit_items(self, batch_id):
+        """Дописывает недостающие элементы комплекта в тот же заказ."""
+        missing = self.check_order_completeness(batch_id)
+        if not missing:
+            return 0
+        first = self.conn.execute(
+            "SELECT * FROM orders WHERE order_batch_id=? LIMIT 1", (batch_id,)).fetchone()
+        tpl = dict(first) if first else {}
+        added = 0
+        for m in missing:
+            data = {k: tpl.get(k, "") for k in
+                    ("manufacturer", "subproject", "kd", "currency", "delivery_term",
+                     "delivery_unit", "name_eng", "note")}
+            data.update({"article": m["article"], "name": m["name"],
+                         "quantity": int(round(m["short"])) or 1,
+                         "price": 0, "item_status": "Не заказан",
+                         "note": f"Комплект к {m['base_article']} ({m['kit']})"})
+            try:
+                self.add_order(batch_id, data)
+                added += 1
+            except Exception as e:
+                print(f"[bom] add item: {e}")
+        return added
+
+    def project_completeness(self, project_name=None):
+        """Сводка недостающего по всем заказам проекта."""
+        out = []
+        for b in self.get_order_batches():
+            if project_name and (b["project_name"] or "") != project_name:
+                continue
+            miss = self.check_order_completeness(b["order_batch_id"])
+            if miss:
+                out.append({"batch_id": b["order_batch_id"],
+                            "project": b["project_name"] or "",
+                            "supplier": b["supplier"] or "", "missing": miss})
+        return out
+
+    # ---------- дубли артикулов ----------
+    def find_article_duplicates(self, project_name, article, exclude_batch=None):
+        """Где ещё этот артикул заказан в рамках проекта."""
+        key = self._art_key(article)
+        if not key:
+            return []
+        out = []
+        for r in self.conn.execute(
+                """SELECT order_batch_id, article, name, quantity, IFNULL(qty_received,0) qr,
+                          order_date, supplier, invoice_number, received
+                   FROM orders WHERE project_name=?""", (project_name or "",)).fetchall():
+            if self._art_key(r["article"]) != key:
+                continue
+            if exclude_batch is not None and r["order_batch_id"] == exclude_batch:
+                continue
+            out.append(dict(r))
+        return out
+
+    def project_duplicates(self, project_name=None):
+        """Артикулы, встречающиеся в двух и более заказах проекта."""
+        groups = {}
+        for r in self.conn.execute(
+                """SELECT order_batch_id, project_name, article, name, quantity,
+                          IFNULL(qty_received,0) qr, order_date, supplier, received
+                   FROM orders WHERE article IS NOT NULL AND article!=''""").fetchall():
+            if project_name and (r["project_name"] or "") != project_name:
+                continue
+            key = (r["project_name"] or "", self._art_key(r["article"]))
+            groups.setdefault(key, []).append(dict(r))
+        out = []
+        for (proj, key), rows in groups.items():
+            batches = {x["order_batch_id"] for x in rows}
+            if len(batches) < 2:
+                continue
+            out.append({"project": proj, "article": rows[0]["article"],
+                        "name": rows[0]["name"], "rows": rows,
+                        "batches": sorted(batches),
+                        "total": sum(self._n(x["quantity"]) for x in rows)})
+        out.sort(key=lambda x: (-len(x["batches"]), x["article"]))
+        return out
+
+    # ---------- рейтинг поставщиков ----------
+    def supplier_rating(self, project_name=None):
+        """Факт vs обещанный срок, %% просрочек, динамика цен."""
+        today = datetime.now().date()
+        groups = {}
+        q = """SELECT order_batch_id, project_name, supplier, article, name, quantity, price,
+                      currency, order_date, payment_date, max_delivery_date, receipt_date,
+                      received, IFNULL(partial_received,0) part"""
+        opt = [c for c in ("eta_date", "confirm_date") if self._has_col("orders", c)]
+        if opt:
+            q += ", " + ", ".join(opt)
+        q += " FROM orders"
+        for r in self.conn.execute(q).fetchall():
+            if project_name and (r["project_name"] or "") != project_name:
+                continue
+            sup = (r["supplier"] or "").strip() or "— не указан —"
+            g = groups.setdefault(sup, {"batches": {}, "delays": [], "late": 0, "closed": 0,
+                                        "open_late": 0, "prices": {}, "rows": 0})
+            g["rows"] += 1
+            bid = r["order_batch_id"]
+            promised = None
+            for k in ("eta_date", "max_delivery_date"):
+                if k in r.keys() and r[k]:
+                    promised = self.pf_parse(r[k]) if hasattr(self, "pf_parse") else None
+                    if promised:
+                        break
+            fact = self.pf_parse(r["receipt_date"]) if r["receipt_date"] else None
+            b = g["batches"].setdefault(bid, {"promised": None, "fact": None,
+                                              "received": 0, "date": r["order_date"] or ""})
+            if promised and (b["promised"] is None or promised > b["promised"]):
+                b["promised"] = promised
+            if fact and (b["fact"] is None or fact > b["fact"]):
+                b["fact"] = fact
+            b["received"] = max(b["received"], int(r["received"] or 0))
+            art = self._art_key(r["article"])
+            price = self._n(r["price"])
+            if art and price > 0:
+                rub = price * self.get_rate(r["currency"])
+                g["prices"].setdefault(art, []).append((r["order_date"] or "", rub, price,
+                                                        r["currency"] or ""))
+        for sup, g in groups.items():
+            for bid, b in g["batches"].items():
+                if b["received"] and b["promised"] and b["fact"]:
+                    g["closed"] += 1
+                    d = (b["fact"].date() - b["promised"].date()).days
+                    g["delays"].append(d)
+                    if d > 0:
+                        g["late"] += 1
+                elif not b["received"] and b["promised"] and b["promised"].date() < today:
+                    g["open_late"] += 1
+        out = []
+        for sup, g in groups.items():
+            delays = sorted(g["delays"])
+            n = len(delays)
+            med = delays[n // 2] if n else None
+            avg = sum(delays) / n if n else None
+            worst = max(delays) if n else None
+            late_pct = (g["late"] / n * 100) if n else 0.0
+            growth = []
+            for art, series in g["prices"].items():
+                if len(series) < 2:
+                    continue
+                series.sort(key=lambda x: str(x[0]))
+                first, last = series[0][1], series[-1][1]
+                if first > 0:
+                    growth.append((last - first) / first * 100)
+            grow = sum(growth) / len(growth) if growth else None
+            out.append({"supplier": sup, "orders": len(g["batches"]), "positions": g["rows"],
+                        "closed": n, "late": g["late"], "late_pct": round(late_pct, 1),
+                        "median": med, "avg": round(avg, 1) if avg is not None else None,
+                        "worst": worst, "open_late": g["open_late"],
+                        "price_growth": round(grow, 1) if grow is not None else None,
+                        "price_items": len(growth)})
+        out.sort(key=lambda x: (-(x["open_late"] or 0), -(x["late_pct"] or 0),
+                                -(x["price_growth"] or -999)))
+        return out
+
+    def _has_col(self, table, col):
+        try:
+            return any(r[1] == col for r in self.conn.execute(f"PRAGMA table_info({table})"))
+        except sqlite3.Error:
+            return False
     def __init__(self, db_path):
         self.db_path = db_path
         db_dir = os.path.dirname(os.path.abspath(db_path))
@@ -100,6 +386,7 @@ class DatabaseManager:
         self.ensure_column("projects", "orders_cost_coef", "REAL DEFAULT 1.8")        
         self._ensure_indexes()
         self._ensure_fully_paid_triggers()   # после создания всех таблиц
+        self._ensure_bom_tables()
 
         # ================= Переписка (IMAP) =================
     def _ensure_mail_tables(self):

@@ -13,4 +13,5 @@
         <Button android:id="@+id/btnSave" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="Сохранить" android:layout_marginTop="16dp"/>
         <TextView android:layout_width="match_parent" android:layout_height="wrap_content" android:text="⚠️ Пароль — из «Пароли для внешних приложений» Mail.ru. Для обновления положите BasaProject.apk в указанную папку." android:textColor="#B00020" android:layout_marginTop="16dp"/>
     </LinearLayout>
+    app:tabMode="scrollable"
 </ScrollView>
