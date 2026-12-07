@@ -28,12 +28,14 @@ jobs:
 
       - name: Зависимости
         run: |
+        shell: bash
           python -m pip install --upgrade pip wheel setuptools
           if [ -f requirements.txt ]; then pip install -r requirements.txt || true; fi
           pip install pyinstaller openpyxl pillow pymupdf pytesseract
 
       - name: Проверка кода
         run: |
+        shell: bash
           python - <<'EOF'
           import ast, pathlib, sys
           SKIP = {".git","build","dist","__pycache__","app","gradle",".gradle","logs","backups"}
@@ -55,6 +57,7 @@ jobs:
 
       - name: Архив и .deb
         run: |
+        shell: bash
           VER=$(date +%Y.%m.%d)
           ARCH=$(dpkg --print-architecture)
           tar -czf dist/basa-project-linux-$VER.tar.gz -C dist basa-project

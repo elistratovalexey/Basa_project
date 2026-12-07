@@ -46,16 +46,6 @@ jobs:
         with: { python-version: '3.12' }
       - uses: actions/download-artifact@v4
         with: { name: version-json, path: . }
-      - name: Prepare signing key
-        env:
-          SIGNING_KEY_BASE64: ${{ secrets.SIGNING_KEY_BASE64 }}
-        run: |
-          if [ -n "$SIGNING_KEY_BASE64" ]; then
-            echo "$SIGNING_KEY_BASE64" | base64 -d > "$RUNNER_TEMP/basa.keystore"
-            echo "KEYSTORE_FILE=$RUNNER_TEMP/basa.keystore" >> "$GITHUB_ENV"
-          else
-            echo "::warning::Секрет SIGNING_KEY_BASE64 не задан — APK со случайным ключом"
-          fi
       - name: Build APK
         env:
           VERSION_CODE: ${{ github.run_number }}
@@ -98,6 +88,7 @@ jobs:
           BASA_ONEFILE=0 pyinstaller --noconfirm --clean basa_linux.spec
       - name: Архив и .deb
         run: |
+        shell: bash
           V=${{ needs.meta.outputs.version }}; A=$(dpkg --print-architecture)
           mkdir -p out
           tar -czf out/basa-project-linux-$V.tar.gz -C dist basa-project

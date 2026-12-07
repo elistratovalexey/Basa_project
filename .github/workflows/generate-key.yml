@@ -15,6 +15,7 @@ jobs:
 
       - name: Generate keystore
         run: |
+        shell: bash
           PASS=$(openssl rand -hex 16)
           keytool -genkeypair -v \
             -keystore basa.keystore \
