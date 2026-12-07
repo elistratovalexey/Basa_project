@@ -27,15 +27,15 @@ jobs:
           sudo apt-get install -y python3-tk tesseract-ocr tesseract-ocr-rus dpkg-dev xvfb
 
       - name: Зависимости
-        run: |
         shell: bash
+        run: |
           python -m pip install --upgrade pip wheel setuptools
           if [ -f requirements.txt ]; then pip install -r requirements.txt || true; fi
           pip install pyinstaller openpyxl pillow pymupdf pytesseract
 
       - name: Проверка кода
-        run: |
         shell: bash
+        run: |
           python - <<'EOF'
           import ast, pathlib, sys
           SKIP = {".git","build","dist","__pycache__","app","gradle",".gradle","logs","backups"}
@@ -56,8 +56,8 @@ jobs:
         run: pyinstaller --noconfirm --clean basa_linux.spec
 
       - name: Архив и .deb
-        run: |
         shell: bash
+        run: |
           VER=$(date +%Y.%m.%d)
           ARCH=$(dpkg --print-architecture)
           tar -czf dist/basa-project-linux-$VER.tar.gz -C dist basa-project
