@@ -151,6 +151,22 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun checkUpdate() {
+        Toast.makeText(this, "Проверяю GitHub…", Toast.LENGTH_SHORT).show()
+        GitHubUpdateManager.check(this) { res, msg, info ->
+            when (res) {
+                GitHubUpdateManager.Result.UPDATE ->
+                    GitHubUpdateManager.prompt(this, info!!) { apk -> GitHubUpdateManager.install(this, apk) }
+                GitHubUpdateManager.Result.NONE ->
+                    Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+                else -> {
+                    Toast.makeText(this, "$msg — проверяю облако", Toast.LENGTH_LONG).show()
+                    checkUpdateCloud()
+                }
+            }
+        }
+    }
+
+    private fun checkUpdateCloud() {
         Toast.makeText(this, "Проверяю обновление в облаке...", Toast.LENGTH_SHORT).show()
         AppUpdateManager(this).check { result, message, file ->
             runOnUiThread {

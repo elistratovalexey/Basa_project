@@ -1,0 +1,168 @@
+name: Release (Windows + Linux + Android)
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Версия (например 1.9.176)'
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  meta:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+      code: ${{ steps.v.outputs.code }}
+    steps:
+      - id: v
+        run: |
+          if [ -n "${{ github.event.inputs.version }}" ]; then
+            V="${{ github.event.inputs.version }}"
+          else
+            V="${GITHUB_REF_NAME#v}"
+          fi
+          echo "version=$V" >> $GITHUB_OUTPUT
+          echo "code=$(echo $V | awk -F. '{print $3}')" >> $GITHUB_OUTPUT
+
+  windows:
+    needs: meta
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.12' }
+      - name: Версия
+        shell: bash
+        run: |
+          cat > version.py <<EOF
+          __version__ = "${{ needs.meta.outputs.version }}"
+          VERSION_CODE = ${{ needs.meta.outputs.code }}
+          BUILD_DATE = "$(date +%d.%m.%Y)"
+          COMMIT = "${GITHUB_SHA::7}"
+          EOF
+      - run: |
+          pip install pyinstaller openpyxl pillow pymupdf pytesseract
+          if (Test-Path requirements.txt) { pip install -r requirements.txt }
+      - run: pyinstaller --noconfirm --clean basa.spec
+      - name: Установщик
+        shell: pwsh
+        run: |
+          $v = "${{ needs.meta.outputs.version }}"
+          if (Test-Path installer.iss) {
+            choco install innosetup -y --no-progress
+            & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" /DAppVersion=$v installer.iss
+          }
+          New-Item -ItemType Directory -Force -Path out | Out-Null
+          Get-ChildItem -Recurse -Include *.exe -Path dist,Output -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -match 'Setup' } |
+            ForEach-Object { Copy-Item $_.FullName "out/BasaProject-Setup-$v.exe" }
+          if (-not (Test-Path "out/BasaProject-Setup-$v.exe")) {
+            Compress-Archive -Path dist/* -DestinationPath "out/BasaProject-$v-windows.zip"
+          }
+      - uses: actions/upload-artifact@v4
+        with: { name: win, path: out/* }
+
+  linux:
+    needs: meta
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.12' }
+      - run: sudo apt-get update -qq && sudo apt-get install -y python3-tk dpkg-dev
+      - name: Версия
+        run: |
+          cat > version.py <<EOF
+          __version__ = "${{ needs.meta.outputs.version }}"
+          VERSION_CODE = ${{ needs.meta.outputs.code }}
+          BUILD_DATE = "$(date +%d.%m.%Y)"
+          COMMIT = "${GITHUB_SHA::7}"
+          EOF
+      - run: |
+          pip install pyinstaller openpyxl pillow pymupdf pytesseract
+          if [ -f requirements.txt ]; then pip install -r requirements.txt; fi
+          BASA_ONEFILE=0 pyinstaller --noconfirm --clean basa_linux.spec
+      - name: tar.gz и .deb
+        run: |
+          V=${{ needs.meta.outputs.version }}; A=$(dpkg --print-architecture)
+          mkdir -p out
+          tar -czf out/basa-project-linux-$V.tar.gz -C dist basa-project
+          P=build/deb
+          mkdir -p $P/DEBIAN $P/opt/basa-project $P/usr/bin $P/usr/share/applications
+          cp -a dist/basa-project/. $P/opt/basa-project/
+          printf 'Package: basa-project\nVersion: %s\nSection: office\nPriority: optional\nArchitecture: %s\nDepends: libtk8.6 | libtk8.7\nMaintainer: Alexey Elistratov\nDescription: Управление проектами\n' "$V" "$A" > $P/DEBIAN/control
+          printf '#!/usr/bin/env bash\nexec /opt/basa-project/basa-project "$@"\n' > $P/usr/bin/basa-project
+          chmod 755 $P/usr/bin/basa-project
+          printf '[Desktop Entry]\nType=Application\nName=Управление проектами\nExec=/opt/basa-project/basa-project\nTerminal=false\nCategories=Office;\n' > $P/usr/share/applications/basa-project.desktop
+          dpkg-deb --build --root-owner-group $P out/basa-project_${V}_${A}.deb
+      - uses: actions/upload-artifact@v4
+        with: { name: linux, path: out/* }
+
+  android:
+    needs: meta
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: '17' }
+      - uses: gradle/actions/setup-gradle@v3
+      - name: Версия
+        run: |
+          cat > version.py <<EOF
+          __version__ = "${{ needs.meta.outputs.version }}"
+          VERSION_CODE = ${{ needs.meta.outputs.code }}
+          EOF
+          sed -i "s/versionName = \".*\"/versionName = \"${{ needs.meta.outputs.version }}\"/" app/build.gradle.kts
+          sed -i "s/versionCode = [0-9]*/versionCode = ${{ needs.meta.outputs.code }}/" app/build.gradle.kts
+      - run: |
+          chmod +x gradlew
+          ./gradlew assembleRelease --no-daemon || ./gradlew assembleDebug --no-daemon
+      - name: APK
+        run: |
+          V=${{ needs.meta.outputs.version }}
+          mkdir -p out
+          APK=$(find app/build/outputs/apk -name '*.apk' | head -1)
+          cp "$APK" "out/BasaProject-$V.apk"
+      - uses: actions/upload-artifact@v4
+        with: { name: android, path: out/* }
+
+  publish:
+    needs: [meta, windows, linux, android]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with: { path: all }
+      - name: release.json
+        run: |
+          V=${{ needs.meta.outputs.version }}
+          mkdir -p rel && cp all/*/* rel/ 2>/dev/null || true
+          python3 - <<'EOF'
+          import hashlib, json, os, pathlib
+          v = "${{ needs.meta.outputs.version }}"
+          code = int("${{ needs.meta.outputs.code }}" or 0)
+          d = pathlib.Path("rel")
+          sha = {}
+          for f in sorted(d.iterdir()):
+              if f.is_file() and f.name != "release.json":
+                  sha[f.name] = hashlib.sha256(f.read_bytes()).hexdigest()
+          notes = os.environ.get("NOTES") or f"Версия {v}: сборки Windows, Linux, Android."
+          (d / "release.json").write_text(json.dumps(
+              {"version": v, "versionCode": code, "notes": notes, "sha256": sha},
+              ensure_ascii=False, indent=2), encoding="utf-8")
+          print(json.dumps(sha, indent=2))
+          EOF
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ needs.meta.outputs.version }}
+          name: v${{ needs.meta.outputs.version }}
+          body: |
+            Сборки для Windows, Linux и Android.
+            Программа проверяет этот релиз кнопкой «⬆ GitHub» (Windows/Linux) и «⬆» (Android).
+          files: rel/*
+          draft: false
+          prerelease: false
