@@ -170,6 +170,8 @@ class GitHubUpdateDialog(tk.Toplevel):
     """Окно проверки/загрузки обновления с GitHub."""
 
     def __init__(self, parent, app=None):
+        self._tk_alive = True
+        self._tk_jobs = []
         super().__init__(parent)
         self.app = app
         self.info = None
@@ -215,6 +217,46 @@ class GitHubUpdateDialog(tk.Toplevel):
         except tk.TclError:
             pass
 
+    def _tk_safe_after(self, ms, fn=None, *a):
+        """after(), который не переживает закрытие окна."""
+        if not getattr(self, "_tk_alive", False):
+            return None
+        try:
+            if not self.winfo_exists():
+                return None
+            job = self.after(ms, self._tk_guard(fn), *a)
+            self._tk_jobs.append(job)
+            return job
+        except tk.TclError:
+            return None
+
+    def _tk_guard(self, fn):
+        def run():
+            if not getattr(self, "_tk_alive", False):
+                return
+            try:
+                if not self.winfo_exists():
+                    return
+            except tk.TclError:
+                return
+            try:
+                fn()
+            except tk.TclError:
+                pass
+        return run
+
+    def destroy(self):
+        self._tk_alive = False
+        for j in getattr(self, "_tk_jobs", []):
+            try:
+                self.after_cancel(j)
+            except Exception:
+                pass
+        self._tk_jobs = []
+        try:
+            super().destroy()
+        except tk.TclError:
+            pass
     def _set_notes(self, text):
         self.txt.config(state="normal")
         self.txt.delete("1.0", tk.END)
@@ -231,10 +273,10 @@ class GitHubUpdateDialog(tk.Toplevel):
         def work():
             try:
                 info = check()
-                self.after(0, lambda: self._checked(info))
+                self._tk_safe_after(0, lambda: self._checked(info))
             except Exception as e:
                 m = str(e)
-                self.after(0, lambda x=m: self._failed(x))
+                self._tk_safe_after(0, lambda x=m: self._failed(x))
         threading.Thread(target=work, daemon=True).start()
 
     def _checked(self, info):
@@ -278,18 +320,18 @@ class GitHubUpdateDialog(tk.Toplevel):
 
         def prog(got, total):
             pct = got * 100 / max(total, 1)
-            self.after(0, lambda p=pct: self.pb.configure(value=p))
-            self.after(0, lambda g=got, t=total: self.lbl_state.config(
+            self._tk_safe_after(0, lambda p=pct: self.pb.configure(value=p))
+            self._tk_safe_after(0, lambda g=got, t=total: self.lbl_state.config(
                 text=f"Загрузка: {g / 1048576:.1f} / {t / 1048576:.1f} МБ"))
 
         def work():
             try:
                 download(self.asset["url"], dest, prog, sha)
                 msg = apply_update(dest)
-                self.after(0, lambda: self._done(msg))
+                self._tk_safe_after(0, lambda: self._done(msg))
             except Exception as e:
                 m = str(e)
-                self.after(0, lambda x=m: self._dl_fail(x))
+                self._tk_safe_after(0, lambda x=m: self._dl_fail(x))
         threading.Thread(target=work, daemon=True).start()
 
     def _done(self, msg):

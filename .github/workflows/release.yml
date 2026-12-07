@@ -36,6 +36,9 @@ jobs:
   windows:
     needs: meta
     runs-on: windows-latest
+    env:
+      PYTHONIOENCODING: utf-8
+      PYTHONUTF8: "1"
     steps:
       - uses: actions/checkout@v4
         with: { fetch-depth: 0 }
