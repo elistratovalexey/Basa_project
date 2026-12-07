@@ -17,21 +17,25 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 0          # КРИТИЧНО: полная история для номера сборки
+          fetch-depth: 0
       - uses: actions/setup-python@v5
-        with: { python-version: '3.12' }
+        with:
+          python-version: '3.12'
       - id: v
+        shell: bash
         run: |
           python version.py --write
-          python - <<'EOF' >> $GITHUB_OUTPUT
+          python - <<'PY' >> "$GITHUB_OUTPUT"
           import json
           d = json.load(open("version.json", encoding="utf-8"))
           print("version=" + d["version"])
           print("build=" + str(d["build"]))
-          EOF
+          PY
           cat version.json
       - uses: actions/upload-artifact@v4
-        with: { name: version-json, path: version.json }
+        with:
+          name: version-json
+          path: version.json
 
   windows:
     needs: meta
@@ -41,20 +45,24 @@ jobs:
       PYTHONUTF8: "1"
     steps:
       - uses: actions/checkout@v4
-        with: { fetch-depth: 0 }
+        with:
+          fetch-depth: 0
       - uses: actions/setup-python@v5
-        with: { python-version: '3.12' }
+        with:
+          python-version: '3.12'
       - uses: actions/download-artifact@v4
-        with: { name: version-json, path: . }
-      - name: Build APK
-        env:
-          VERSION_CODE: ${{ github.run_number }}
-          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
-        run: gradle assembleDebug --no-daemon
-      - run: |
+        with:
+          name: version-json
+          path: .
+      - name: Зависимости
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
           pip install pyinstaller openpyxl pillow pymupdf pytesseract
           if (Test-Path requirements.txt) { pip install -r requirements.txt }
-      - run: pyinstaller --noconfirm --clean basa.spec
+      - name: Сборка
+        shell: pwsh
+        run: pyinstaller --noconfirm --clean basa.spec
       - name: Установщик
         shell: pwsh
         run: |
@@ -69,24 +77,39 @@ jobs:
           if ($exe) { Copy-Item $exe.FullName "out/BasaProject-Setup-$v.exe" }
           else { Compress-Archive -Path dist/* -DestinationPath "out/BasaProject-$v-windows.zip" }
       - uses: actions/upload-artifact@v4
-        with: { name: win, path: out/* }
+        with:
+          name: win
+          path: out/*
 
   linux:
     needs: meta
     runs-on: ubuntu-24.04
+    env:
+      PYTHONIOENCODING: utf-8
+      PYTHONUTF8: "1"
     steps:
       - uses: actions/checkout@v4
-        with: { fetch-depth: 0 }
+        with:
+          fetch-depth: 0
       - uses: actions/setup-python@v5
-        with: { python-version: '3.12' }
+        with:
+          python-version: '3.12'
       - uses: actions/download-artifact@v4
-        with: { name: version-json, path: . }
-      - run: sudo apt-get update -qq && sudo apt-get install -y python3-tk dpkg-dev
-      - run: |
+        with:
+          name: version-json
+          path: .
+      - name: Системные пакеты
+        shell: bash
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y python3-tk dpkg-dev
+      - name: Сборка
+        shell: bash
+        run: |
           pip install pyinstaller openpyxl pillow pymupdf pytesseract
           if [ -f requirements.txt ]; then pip install -r requirements.txt; fi
           BASA_ONEFILE=0 pyinstaller --noconfirm --clean basa_linux.spec
-      - name: Архив и .deb
+      - name: Архив и deb
         shell: bash
         run: |
           set -e
@@ -119,36 +142,62 @@ jobs:
           } > "$P/usr/share/applications/basa-project.desktop"
           dpkg-deb --build --root-owner-group "$P" "out/basa-project_${V}_${A}.deb"
           ls -lh out/
-
       - uses: actions/upload-artifact@v4
-        with: { name: linux, path: out/* }
+        with:
+          name: linux
+          path: out/*
 
   android:
     needs: meta
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-        with: { fetch-depth: 0 }
-      - uses: actions/setup-python@v5
-        with: { python-version: '3.12' }
+        with:
+          fetch-depth: 0
       - uses: actions/setup-java@v4
-        with: { distribution: temurin, java-version: '17' }
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
       - uses: gradle/actions/setup-gradle@v3
         with:
           gradle-version: '8.5'
-      - name: Версия из version.py
+      - name: Ключ подписи
+        shell: bash
+        env:
+          SIGNING_KEY_BASE64: ${{ secrets.SIGNING_KEY_BASE64 }}
+        run: |
+          if [ -n "$SIGNING_KEY_BASE64" ]; then
+            echo "$SIGNING_KEY_BASE64" | base64 -d > "$RUNNER_TEMP/basa.keystore"
+            echo "KEYSTORE_FILE=$RUNNER_TEMP/basa.keystore" >> "$GITHUB_ENV"
+          else
+            echo "::warning::SIGNING_KEY_BASE64 не задан — APK с debug-ключом"
+          fi
+      - name: Версия
+        shell: bash
         run: |
           python version.py --write
-          python version.py
           cat version.json
-      - run: |
-                    gradle assembleDebug --no-daemon
-      - run: |
+      - name: Сборка APK
+        shell: bash
+        env:
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          VERSION_CODE: ${{ needs.meta.outputs.build }}
+        run: gradle assembleDebug --no-daemon
+      - name: Копирование APK
+        shell: bash
+        run: |
           V=${{ needs.meta.outputs.version }}
           mkdir -p out
-          cp "$(find app/build/outputs/apk -name '*.apk' | head -1)" "out/BasaProject-$V.apk"
+          APK=$(find app/build/outputs/apk -name '*.apk' | head -1)
+          cp "$APK" "out/BasaProject-$V.apk"
+          ls -lh out/
       - uses: actions/upload-artifact@v4
-        with: { name: android, path: out/* }
+        with:
+          name: android
+          path: out/*
 
   publish:
     needs: [meta, windows, linux, android]
@@ -156,35 +205,31 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
-        with: { path: all }
+        with:
+          path: all
       - name: release.json
+        shell: bash
         run: |
           mkdir -p rel
-          cp all/win/* all/linux/* all/android/* rel/ 2>/dev/null || true
+          cp all/win/* rel/ 2>/dev/null || true
+          cp all/linux/* rel/ 2>/dev/null || true
+          cp all/android/* rel/ 2>/dev/null || true
           cp all/version-json/version.json rel/version.json
-          python - <<'EOF'
+          python3 - <<'PY'
           import hashlib, json, pathlib
           d = pathlib.Path("rel")
           info = json.loads((d / "version.json").read_text(encoding="utf-8"))
           sha = {f.name: hashlib.sha256(f.read_bytes()).hexdigest()
                  for f in sorted(d.iterdir()) if f.is_file() and f.name != "release.json"}
-          meta = {
-              "version": info["version"],
-              "versionCode": info["build"],
-              "base": info["base"],
-              "date": info["date"],
-              "sha": info["sha"],
-              "notes": f"Версия {info['full']}\nСборки: Windows, Linux, Android.",
-              "sha256": sha,
-          }
+          meta = {"version": info["version"], "versionCode": info["build"],
+                  "base": info["base"], "date": info["date"], "sha": info["sha"],
+                  "notes": "Версия " + info["full"], "sha256": sha}
           (d / "release.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
           print(json.dumps(meta, ensure_ascii=False, indent=2))
-          EOF
+          PY
       - uses: softprops/action-gh-release@v2
         with:
           tag_name: v${{ needs.meta.outputs.version }}
           name: v${{ needs.meta.outputs.version }}
-          body: |
-            Сборки Windows, Linux, Android.
-            Проверка: «⬆ GitHub» (Windows/Linux), «⬆» (Android).
+          body: Сборки Windows, Linux, Android. Проверка обновлений — кнопка GitHub в программе.
           files: rel/*
