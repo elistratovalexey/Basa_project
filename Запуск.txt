@@ -1,0 +1,2 @@
+sudo apt install ./basa-project_1.9.198_amd64.deb
+basa-project                 # запуск из меню или терминала
