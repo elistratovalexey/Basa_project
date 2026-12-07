@@ -51,6 +51,9 @@ PY
 build_exe() {
   local one=${1:-0}
   mkvenv; check
+  echo "== фиксирую версию"
+  "$PY" version.py --write || true
+  "$PY" version.py
   echo "== PyInstaller (onefile=$one)"
   BASA_ONEFILE=$one "$PY" -m PyInstaller --noconfirm --clean basa_linux.spec
   if [[ $one == 0 ]]; then

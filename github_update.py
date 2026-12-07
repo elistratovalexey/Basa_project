@@ -27,30 +27,26 @@ class UpdateError(Exception):
 
 # ======================================================================
 def local_version():
-    """Текущая версия: version.py → config → файл VERSION → 0.0.0."""
+    """Версия из штатного version.py (VERSION = base.build)."""
     try:
-        import version as _v
-        if getattr(_v, "__version__", ""):
-            return str(_v.__version__)
+        from version import VERSION
+        if VERSION:
+            return str(VERSION)
     except Exception:
         pass
-    try:
-        import config as _c
-        for name in ("VERSION", "APP_VERSION", "__version__"):
-            if getattr(_c, name, ""):
-                return str(getattr(_c, name))
-    except Exception:
-        pass
-    for p in ("VERSION", "version.txt"):
-        if os.path.isfile(p):
-            try:
-                with open(p, encoding="utf-8") as f:
-                    v = f.read().strip()
-                if v:
-                    return v
-            except OSError:
-                pass
     return "0.0.0"
+
+
+def local_build():
+    """Номер сборки (число коммитов) — главный критерий сравнения."""
+    try:
+        from version import BUILD_NUMBER
+        return int(BUILD_NUMBER or 0)
+    except Exception:
+        pass
+    v = local_version()
+    parts = re.findall(r"\d+", v)
+    return int(parts[-1]) if parts else 0
 
 
 def _nums(v):
@@ -98,7 +94,14 @@ def check(timeout=20):
         except Exception:
             pass
     info["local"] = local_version()
-    info["has_update"] = is_newer(info["version"], info["local"])
+    info["local_build"] = local_build()
+    remote_build = int(info.get("version_code") or 0)
+    if remote_build <= 0:
+        nums = re.findall(r"\d+", info["version"])
+        remote_build = int(nums[-1]) if nums else 0
+    info["remote_build"] = remote_build
+    info["has_update"] = (remote_build > info["local_build"]) if (remote_build and info["local_build"]) \
+                         else is_newer(info["version"], info["local"])
     return info
 
 
@@ -237,14 +240,15 @@ class GitHubUpdateDialog(tk.Toplevel):
     def _checked(self, info):
         self._busy = False
         self.info = info
-        self.lbl_cur.config(text=f"Установлена версия: {info['local']}")
+        self.lbl_cur.config(text=f"Установлена: {info['local']} (сборка {info['local_build']})")
         self._set_notes(info.get("notes"))
         if not info["has_update"]:
             self.lbl_new.config(text=f"✓ Актуальная версия ({info['version']})", foreground="#198754")
             self.lbl_state.config(text="Обновление не требуется.")
             return
         self.asset = pick_asset(info)
-        self.lbl_new.config(text=f"Доступна версия {info['version']}", foreground="#b02a37")
+        self.lbl_new.config(text=f"Доступна {info['version']} (сборка {info['remote_build']})",
+                            foreground="#b02a37")
         if self.asset:
             mb = (self.asset["size"] or 0) / 1048576
             self.lbl_state.config(text=f"Файл: {self.asset['name']} · {mb:.1f} МБ")

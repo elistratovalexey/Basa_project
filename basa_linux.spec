@@ -9,14 +9,14 @@ hidden = []
 for pkg in ("tabs", "dialogs"):
     if os.path.isdir(pkg):
         hidden += collect_submodules(pkg)
-hidden += ["database","utils","paths","config","cloud_sync","reminders",
+hidden += ["version","database","utils","paths","config","cloud_sync","reminders",
            "mail_db","mail_sync","mail_client","mail_extract","mail_analytics","mail_send",
            "ocr_utils","openpyxl","openpyxl.cell._writer",
            "PIL","PIL.Image","PIL.ImageOps","PIL.ImageFilter","fitz","pytesseract",
            "tkinter","tkinter.ttk","tkinter.filedialog","tkinter.messagebox",
            "tkinter.simpledialog","sqlite3","smtplib","imaplib","webbrowser"]
 
-datas = [(f, ".") for f in ("icon.png","icon.ico","requirements.txt") if os.path.isfile(f)]
+datas = [(f, ".") for f in ("icon.png","icon.ico","requirements.txt","version.json","VERSION") if os.path.isfile(f)]
 datas += [(d, d) for d in ("res","assets","data") if os.path.isdir(d)]
 
 a = Analysis(["app.py"], pathex=["."], binaries=[], datas=datas,

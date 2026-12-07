@@ -4,10 +4,6 @@ on:
   push:
     tags: ['v*']
   workflow_dispatch:
-    inputs:
-      version:
-        description: 'Версия (например 1.9.176)'
-        required: true
 
 permissions:
   contents: write
@@ -17,34 +13,36 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.v.outputs.version }}
-      code: ${{ steps.v.outputs.code }}
+      build: ${{ steps.v.outputs.build }}
     steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0          # КРИТИЧНО: полная история для номера сборки
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.12' }
       - id: v
         run: |
-          if [ -n "${{ github.event.inputs.version }}" ]; then
-            V="${{ github.event.inputs.version }}"
-          else
-            V="${GITHUB_REF_NAME#v}"
-          fi
-          echo "version=$V" >> $GITHUB_OUTPUT
-          echo "code=$(echo $V | awk -F. '{print $3}')" >> $GITHUB_OUTPUT
+          python version.py --write
+          python - <<'EOF' >> $GITHUB_OUTPUT
+          import json
+          d = json.load(open("version.json", encoding="utf-8"))
+          print("version=" + d["version"])
+          print("build=" + str(d["build"]))
+          EOF
+          cat version.json
+      - uses: actions/upload-artifact@v4
+        with: { name: version-json, path: version.json }
 
   windows:
     needs: meta
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
       - uses: actions/setup-python@v5
         with: { python-version: '3.12' }
-      - name: Версия
-        shell: bash
-        run: |
-          cat > version.py <<EOF
-          __version__ = "${{ needs.meta.outputs.version }}"
-          VERSION_CODE = ${{ needs.meta.outputs.code }}
-          BUILD_DATE = "$(date +%d.%m.%Y)"
-          COMMIT = "${GITHUB_SHA::7}"
-          EOF
+      - uses: actions/download-artifact@v4
+        with: { name: version-json, path: . }
       - run: |
           pip install pyinstaller openpyxl pillow pymupdf pytesseract
           if (Test-Path requirements.txt) { pip install -r requirements.txt }
@@ -53,17 +51,15 @@ jobs:
         shell: pwsh
         run: |
           $v = "${{ needs.meta.outputs.version }}"
+          New-Item -ItemType Directory -Force -Path out | Out-Null
           if (Test-Path installer.iss) {
             choco install innosetup -y --no-progress
             & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" /DAppVersion=$v installer.iss
           }
-          New-Item -ItemType Directory -Force -Path out | Out-Null
-          Get-ChildItem -Recurse -Include *.exe -Path dist,Output -ErrorAction SilentlyContinue |
-            Where-Object { $_.Name -match 'Setup' } |
-            ForEach-Object { Copy-Item $_.FullName "out/BasaProject-Setup-$v.exe" }
-          if (-not (Test-Path "out/BasaProject-Setup-$v.exe")) {
-            Compress-Archive -Path dist/* -DestinationPath "out/BasaProject-$v-windows.zip"
-          }
+          $exe = Get-ChildItem -Recurse -Include *.exe -Path dist,Output -ErrorAction SilentlyContinue |
+                 Where-Object { $_.Name -match 'Setup' } | Select-Object -First 1
+          if ($exe) { Copy-Item $exe.FullName "out/BasaProject-Setup-$v.exe" }
+          else { Compress-Archive -Path dist/* -DestinationPath "out/BasaProject-$v-windows.zip" }
       - uses: actions/upload-artifact@v4
         with: { name: win, path: out/* }
 
@@ -72,22 +68,17 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
       - uses: actions/setup-python@v5
         with: { python-version: '3.12' }
+      - uses: actions/download-artifact@v4
+        with: { name: version-json, path: . }
       - run: sudo apt-get update -qq && sudo apt-get install -y python3-tk dpkg-dev
-      - name: Версия
-        run: |
-          cat > version.py <<EOF
-          __version__ = "${{ needs.meta.outputs.version }}"
-          VERSION_CODE = ${{ needs.meta.outputs.code }}
-          BUILD_DATE = "$(date +%d.%m.%Y)"
-          COMMIT = "${GITHUB_SHA::7}"
-          EOF
       - run: |
           pip install pyinstaller openpyxl pillow pymupdf pytesseract
           if [ -f requirements.txt ]; then pip install -r requirements.txt; fi
           BASA_ONEFILE=0 pyinstaller --noconfirm --clean basa_linux.spec
-      - name: tar.gz и .deb
+      - name: Архив и .deb
         run: |
           V=${{ needs.meta.outputs.version }}; A=$(dpkg --print-architecture)
           mkdir -p out
@@ -108,26 +99,24 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
       - uses: actions/setup-java@v4
         with: { distribution: temurin, java-version: '17' }
       - uses: gradle/actions/setup-gradle@v3
-      - name: Версия
+      - name: Версия APK из version.py
         run: |
-          cat > version.py <<EOF
-          __version__ = "${{ needs.meta.outputs.version }}"
-          VERSION_CODE = ${{ needs.meta.outputs.code }}
-          EOF
-          sed -i "s/versionName = \".*\"/versionName = \"${{ needs.meta.outputs.version }}\"/" app/build.gradle.kts
-          sed -i "s/versionCode = [0-9]*/versionCode = ${{ needs.meta.outputs.code }}/" app/build.gradle.kts
+          V=${{ needs.meta.outputs.version }}
+          B=${{ needs.meta.outputs.build }}
+          sed -i "s/versionName = \".*\"/versionName = \"$V\"/" app/build.gradle.kts
+          sed -i "s/versionCode = [0-9]\+/versionCode = $B/" app/build.gradle.kts
+          grep -n "versionName\|versionCode" app/build.gradle.kts
       - run: |
           chmod +x gradlew
           ./gradlew assembleRelease --no-daemon || ./gradlew assembleDebug --no-daemon
-      - name: APK
-        run: |
+      - run: |
           V=${{ needs.meta.outputs.version }}
           mkdir -p out
-          APK=$(find app/build/outputs/apk -name '*.apk' | head -1)
-          cp "$APK" "out/BasaProject-$V.apk"
+          cp "$(find app/build/outputs/apk -name '*.apk' | head -1)" "out/BasaProject-$V.apk"
       - uses: actions/upload-artifact@v4
         with: { name: android, path: out/* }
 
@@ -135,34 +124,37 @@ jobs:
     needs: [meta, windows, linux, android]
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with: { path: all }
       - name: release.json
         run: |
-          V=${{ needs.meta.outputs.version }}
-          mkdir -p rel && cp all/*/* rel/ 2>/dev/null || true
-          python3 - <<'EOF'
-          import hashlib, json, os, pathlib
-          v = "${{ needs.meta.outputs.version }}"
-          code = int("${{ needs.meta.outputs.code }}" or 0)
+          mkdir -p rel
+          cp all/win/* all/linux/* all/android/* rel/ 2>/dev/null || true
+          cp all/version-json/version.json rel/version.json
+          python - <<'EOF'
+          import hashlib, json, pathlib
           d = pathlib.Path("rel")
-          sha = {}
-          for f in sorted(d.iterdir()):
-              if f.is_file() and f.name != "release.json":
-                  sha[f.name] = hashlib.sha256(f.read_bytes()).hexdigest()
-          notes = os.environ.get("NOTES") or f"Версия {v}: сборки Windows, Linux, Android."
-          (d / "release.json").write_text(json.dumps(
-              {"version": v, "versionCode": code, "notes": notes, "sha256": sha},
-              ensure_ascii=False, indent=2), encoding="utf-8")
-          print(json.dumps(sha, indent=2))
+          info = json.loads((d / "version.json").read_text(encoding="utf-8"))
+          sha = {f.name: hashlib.sha256(f.read_bytes()).hexdigest()
+                 for f in sorted(d.iterdir()) if f.is_file() and f.name != "release.json"}
+          meta = {
+              "version": info["version"],
+              "versionCode": info["build"],
+              "base": info["base"],
+              "date": info["date"],
+              "sha": info["sha"],
+              "notes": f"Версия {info['full']}\nСборки: Windows, Linux, Android.",
+              "sha256": sha,
+          }
+          (d / "release.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+          print(json.dumps(meta, ensure_ascii=False, indent=2))
           EOF
       - uses: softprops/action-gh-release@v2
         with:
           tag_name: v${{ needs.meta.outputs.version }}
           name: v${{ needs.meta.outputs.version }}
           body: |
-            Сборки для Windows, Linux и Android.
-            Программа проверяет этот релиз кнопкой «⬆ GitHub» (Windows/Linux) и «⬆» (Android).
+            Сборки Windows, Linux, Android.
+            Проверка: «⬆ GitHub» (Windows/Linux), «⬆» (Android).
           files: rel/*
-          draft: false
-          prerelease: false
