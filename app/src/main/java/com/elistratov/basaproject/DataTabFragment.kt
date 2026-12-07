@@ -93,6 +93,7 @@ class DataTabFragment : Fragment() {
         listView.onItemClickListener = AdapterView.OnItemClickListener { _, _, position, _ ->
             listView.setItemChecked(position, true)
             details.text = records.getOrNull(position)?.details ?: ""
+            try { android.text.util.Linkify.addLinks(details, android.text.util.Linkify.WEB_URLS) } catch (e: Exception) {}
             btnMail?.visibility = if (tab == "plan_fact" &&
                 db.pfNumberFromTitle(records.getOrNull(position)?.title ?: "") != null) View.VISIBLE else View.GONE
         }

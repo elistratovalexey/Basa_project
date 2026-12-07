@@ -1,3 +1,5 @@
+import shutil
+import hashlib
 import sqlite3
 import os
 import glob
@@ -64,6 +66,424 @@ def sync_purchase_payment_flags(self, project_name=None):
 
 class DatabaseManager:
     # ================= КОМПЛЕКТЫ (BOM), ДУБЛИ, РЕЙТИНГ =================
+    # ============ ВЛОЖЕНИЯ / OCR / ПРАЗДНИКИ / КЛОНИРОВАНИЕ ============
+    FILE_KINDS = ("Счёт", "Фото приёмки", "Паспорт", "КП", "Чертёж",
+                  "Накладная", "Упаковочный лист", "Прочее")
+    COUNTRIES = ("Россия", "Китай", "Турция", "Германия", "Италия", "США", "Прочее")
+
+    def _ensure_extra_tables(self):
+        c = self.conn.cursor()
+        c.execute("""CREATE TABLE IF NOT EXISTS item_files (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            entity TEXT NOT NULL,
+            entity_id INTEGER NOT NULL,
+            kind TEXT DEFAULT 'Прочее',
+            title TEXT DEFAULT '',
+            path TEXT DEFAULT '',
+            url TEXT DEFAULT '',
+            sha256 TEXT DEFAULT '',
+            size INTEGER DEFAULT 0,
+            project_name TEXT DEFAULT '',
+            added_at TEXT DEFAULT '',
+            note TEXT DEFAULT '')""")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_files_entity ON item_files(entity, entity_id)")
+        c.execute("""CREATE TABLE IF NOT EXISTS supplier_holidays (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            country TEXT NOT NULL,
+            date TEXT NOT NULL,
+            name TEXT DEFAULT '',
+            UNIQUE(country, date))""")
+        c.execute("""CREATE TABLE IF NOT EXISTS supplier_country (
+            supplier TEXT PRIMARY KEY,
+            country TEXT DEFAULT 'Россия')""")
+        c.execute("""CREATE TABLE IF NOT EXISTS project_templates (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT UNIQUE NOT NULL,
+            source_project TEXT DEFAULT '',
+            created_at TEXT DEFAULT '')""")
+        self.conn.commit()
+        self._seed_holidays()
+
+    # ---------- 1. Вложения ----------
+    def entity_dir(self, project_name, entity, entity_id):
+        """Папка проекта для файлов сущности."""
+        try:
+            from paths import DATA_DIR
+            base = DATA_DIR
+        except Exception:
+            base = os.path.dirname(os.path.abspath(self.db_path)) if hasattr(self, "db_path") else "."
+        safe = re.sub(r'[^\w\- ]', '_', str(project_name or "Без проекта")).strip() or "Без проекта"
+        d = os.path.join(base, "files", safe, str(entity), str(entity_id))
+        os.makedirs(d, exist_ok=True)
+        return d
+
+    def get_item_files(self, entity, entity_id):
+        self._ensure_extra_tables()
+        return self.conn.execute(
+            "SELECT * FROM item_files WHERE entity=? AND entity_id=? ORDER BY kind, id",
+            (entity, int(entity_id))).fetchall()
+
+    def add_item_file(self, entity, entity_id, kind, src_path=None, url=None,
+                      title=None, note="", project_name=""):
+        """Файл копируется в папку проекта; ссылка сохраняется как есть."""
+        self._ensure_extra_tables()
+        path, size, digest, name = "", 0, "", (title or "").strip()
+        if src_path:
+            if not os.path.isfile(src_path):
+                return False, "Файл не найден"
+            d = self.entity_dir(project_name, entity, entity_id)
+            base = os.path.basename(src_path)
+            dst = os.path.join(d, base)
+            stem, ext = os.path.splitext(base)
+            n = 1
+            while os.path.exists(dst):
+                dst = os.path.join(d, f"{stem}_{n}{ext}"); n += 1
+            shutil.copy2(src_path, dst)
+            path = dst
+            size = os.path.getsize(dst)
+            h = hashlib.sha256()
+            with open(dst, "rb") as f:
+                for chunk in iter(lambda: f.read(1 << 20), b""):
+                    h.update(chunk)
+            digest = h.hexdigest()
+            if not name:
+                name = base
+        elif url:
+            url = url.strip()
+            if not name:
+                name = url.rsplit("/", 1)[-1] or url
+        else:
+            return False, "Нужен файл или ссылка"
+        self.conn.execute("""INSERT INTO item_files
+            (entity, entity_id, kind, title, path, url, sha256, size, project_name, added_at, note)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+            (entity, int(entity_id), kind or "Прочее", name, path, url or "", digest, size,
+             project_name or "", datetime.now().strftime("%d.%m.%Y %H:%M:%S"), note))
+        self.conn.commit()
+        return True, path or url
+
+    def delete_item_file(self, fid, remove_file=False):
+        r = self.conn.execute("SELECT path FROM item_files WHERE id=?", (fid,)).fetchone()
+        if remove_file and r and r["path"] and os.path.isfile(r["path"]):
+            try:
+                os.remove(r["path"])
+            except OSError:
+                pass
+        self.conn.execute("DELETE FROM item_files WHERE id=?", (fid,))
+        self.conn.commit()
+
+    def files_count(self, entity, entity_id):
+        self._ensure_extra_tables()
+        return self.conn.execute("SELECT COUNT(*) c FROM item_files WHERE entity=? AND entity_id=?",
+                                 (entity, int(entity_id))).fetchone()["c"]
+
+    # ---------- 3. Праздники поставщика ----------
+    def _seed_holidays(self):
+        if self.conn.execute("SELECT COUNT(*) c FROM supplier_holidays").fetchone()["c"]:
+            return
+        # Плавающие даты (лунный Новый год, Рамазан, Курбан) — ориентировочно,
+        # уточните по производственному календарю поставщика.
+        data = {
+            "Китай": [("01.01", "Новый год"), ("01.05", "День труда"),
+                      ("01.10", "День образования КНР"), ("02.10", "Золотая неделя"),
+                      ("03.10", "Золотая неделя"), ("04.10", "Золотая неделя"),
+                      ("05.10", "Золотая неделя"), ("06.10", "Золотая неделя"),
+                      ("07.10", "Золотая неделя"),
+                      ("17.02.2026", "Чуньцзе (Новый год по лунному календарю)"),
+                      ("18.02.2026", "Чуньцзе"), ("19.02.2026", "Чуньцзе"),
+                      ("20.02.2026", "Чуньцзе"), ("21.02.2026", "Чуньцзе"),
+                      ("06.02.2027", "Чуньцзе"), ("07.02.2027", "Чуньцзе"),
+                      ("08.02.2027", "Чуньцзе"), ("09.02.2027", "Чуньцзе")],
+            "Турция": [("01.01", "Новый год"), ("23.04", "День детей и суверенитета"),
+                       ("01.05", "День труда"), ("19.05", "День молодёжи"),
+                       ("15.07", "День демократии"), ("30.08", "День победы"),
+                       ("29.10", "День республики"),
+                       ("20.03.2026", "Рамазан-байрам"), ("21.03.2026", "Рамазан-байрам"),
+                       ("22.03.2026", "Рамазан-байрам"),
+                       ("27.05.2026", "Курбан-байрам"), ("28.05.2026", "Курбан-байрам"),
+                       ("29.05.2026", "Курбан-байрам"), ("30.05.2026", "Курбан-байрам"),
+                       ("09.03.2027", "Рамазан-байрам"), ("10.03.2027", "Рамазан-байрам"),
+                       ("16.05.2027", "Курбан-байрам"), ("17.05.2027", "Курбан-байрам"),
+                       ("18.05.2027", "Курбан-байрам")],
+            "Германия": [("01.01", "Neujahr"), ("01.05", "Tag der Arbeit"),
+                         ("03.10", "Tag der Deutschen Einheit"),
+                         ("25.12", "1. Weihnachtstag"), ("26.12", "2. Weihnachtstag"),
+                         ("03.04.2026", "Karfreitag"), ("06.04.2026", "Ostermontag"),
+                         ("14.05.2026", "Christi Himmelfahrt"), ("25.05.2026", "Pfingstmontag"),
+                         ("26.03.2027", "Karfreitag"), ("29.03.2027", "Ostermontag"),
+                         ("06.05.2027", "Christi Himmelfahrt"), ("17.05.2027", "Pfingstmontag")],
+        }
+        for country, rows in data.items():
+            for d, nm in rows:
+                self.conn.execute("INSERT OR IGNORE INTO supplier_holidays (country, date, name) "
+                                  "VALUES (?,?,?)", (country, d, nm))
+        self.conn.commit()
+
+    def get_holidays(self, country=None):
+        self._ensure_extra_tables()
+        if country:
+            return self.conn.execute("SELECT * FROM supplier_holidays WHERE country=? ORDER BY date",
+                                     (country,)).fetchall()
+        return self.conn.execute("SELECT * FROM supplier_holidays ORDER BY country, date").fetchall()
+
+    def add_holiday(self, country, date, name=""):
+        try:
+            self.conn.execute("INSERT OR REPLACE INTO supplier_holidays (country, date, name) "
+                              "VALUES (?,?,?)", (country, (date or "").strip(), name))
+            self.conn.commit()
+            return True
+        except sqlite3.Error:
+            return False
+
+    def delete_holiday(self, hid):
+        self.conn.execute("DELETE FROM supplier_holidays WHERE id=?", (hid,))
+        self.conn.commit()
+
+    def get_supplier_country(self, supplier):
+        self._ensure_extra_tables()
+        r = self.conn.execute("SELECT country FROM supplier_country WHERE supplier=?",
+                              ((supplier or "").strip(),)).fetchone()
+        if r:
+            return r["country"]
+        s = (supplier or "").lower()
+        if any(k in s for k in ("китай", "china", "co.,ltd", "co., ltd", "shenzhen", "shanghai")):
+            return "Китай"
+        if any(k in s for k in ("turkey", "türkiye", "турци", " san. ", " tic. ", "a.ş", "as.")):
+            return "Турция"
+        if any(k in s for k in ("gmbh", "герман", "germany", " ag ", "siemens", "festo")):
+            return "Германия"
+        return "Россия"
+
+    def set_supplier_country(self, supplier, country):
+        self._ensure_extra_tables()
+        self.conn.execute("INSERT OR REPLACE INTO supplier_country (supplier, country) VALUES (?,?)",
+                          ((supplier or "").strip(), country))
+        self.conn.commit()
+
+    def _holiday_set(self, country):
+        out = set()
+        for r in self.get_holidays(country):
+            d = (r["date"] or "").strip()
+            if len(d) == 5:                     # ДД.ММ — ежегодно
+                out.add(d)
+            else:
+                dt = self.pf_parse(d) if hasattr(self, "pf_parse") else None
+                if dt:
+                    out.add(dt.strftime("%d.%m.%Y"))
+        return out
+
+    def is_workday(self, d, country="Россия"):
+        weekend = {5, 6}                        # сб, вс — для всех перечисленных стран
+        if d.weekday() in weekend:
+            return False
+        hs = self._holiday_set(country)
+        return d.strftime("%d.%m") not in hs and d.strftime("%d.%m.%Y") not in hs
+
+    def calc_date(self, base_str, term, unit, country="Россия", roll_forward=True):
+        """Срок с учётом календаря страны поставщика."""
+        base = self.pf_parse(base_str) if hasattr(self, "pf_parse") else None
+        if base is None or not term:
+            return ""
+        n = int(float(term))
+        if n <= 0:
+            return ""
+        u = unit or "Календарные дни"
+        if u == "Рабочие дни":
+            d = base
+            added = 0
+            guard = 0
+            while added < n and guard < 5000:
+                d += timedelta(days=1)
+                if self.is_workday(d, country):
+                    added += 1
+                guard += 1
+        elif u == "Недели":
+            d = base + timedelta(days=7 * n)
+        elif u == "Месяцы":
+            y, m = base.year + (base.month - 1 + n) // 12, (base.month - 1 + n) % 12 + 1
+            day = min(base.day, [31, 29 if y % 4 == 0 and (y % 100 != 0 or y % 400 == 0) else 28,
+                                 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][m - 1])
+            d = base.replace(year=y, month=m, day=day)
+        else:
+            d = base + timedelta(days=n)
+        if roll_forward:
+            guard = 0
+            while not self.is_workday(d, country) and guard < 60:
+                d += timedelta(days=1); guard += 1
+        return d.strftime("%d.%m.%Y")
+
+    # ---------- 4. Клонирование ----------
+    def clone_project(self, src_name, new_name, parts=None, reset_status=True,
+                      shift_days=0, as_template=False):
+        """Копия проекта. parts: specifications, purchases, orders, plan_fact, payments, subprojects."""
+        src_name = (src_name or "").strip(); new_name = (new_name or "").strip()
+        if not src_name or not new_name:
+            return False, "Нужны имя источника и новое имя"
+        if self.get_project_id(new_name):
+            return False, "Проект с таким именем уже есть"
+        parts = set(parts or ("specifications", "purchases", "orders", "plan_fact", "subprojects"))
+        pid_src = self.get_project_id(src_name)
+        if not pid_src:
+            return False, "Исходный проект не найден"
+        row = self.conn.execute("SELECT * FROM projects WHERE id=?", (pid_src,)).fetchone()
+        cols = [r[1] for r in self.conn.execute("PRAGMA table_info(projects)")]
+        data = {k: row[k] for k in cols if k not in ("id", "name")}
+        if "folder_path" in data and data["folder_path"]:
+            data["folder_path"] = str(data["folder_path"]).rstrip("\\/") + "_" + new_name
+        keys = ", ".join(["name"] + list(data.keys()))
+        ph = ", ".join("?" for _ in range(len(data) + 1))
+        cur = self.conn.execute(f"INSERT INTO projects ({keys}) VALUES ({ph})",
+                                [new_name] + list(data.values()))
+        pid_new = cur.lastrowid
+        self.conn.commit()
+        report = {}
+
+        def copy_table(table, where, args, mapping):
+            rows = self.conn.execute(f"SELECT * FROM {table} WHERE {where}", args).fetchall()
+            if not rows:
+                return 0
+            tcols = [r[1] for r in self.conn.execute(f"PRAGMA table_info({table})")]
+            n = 0
+            for r in rows:
+                d = {k: r[k] for k in tcols if k != "id"}
+                d.update(mapping)
+                if reset_status:
+                    for k in ("received", "ordered", "in_order", "paid", "fully_paid",
+                              "partial_received", "price_request"):
+                        if k in d:
+                            d[k] = 0
+                    for k in ("receipt_date", "order_date", "payment_date", "delivery_date",
+                              "start_fact", "end_fact", "eta_date", "confirm_date", "ship_date"):
+                        if k in d:
+                            d[k] = ""
+                    if "status" in d:
+                        d["status"] = ""
+                if shift_days:
+                    for k in ("start_plan", "end_plan", "contract_date", "remind_date"):
+                        if k in d and d[k]:
+                            dt = self.pf_parse(d[k])
+                            if dt:
+                                d[k] = (dt + timedelta(days=shift_days)).strftime("%d.%m.%Y")
+                kk = ", ".join(d.keys()); pp = ", ".join("?" for _ in d)
+                self.conn.execute(f"INSERT INTO {table} ({kk}) VALUES ({pp})", list(d.values()))
+                n += 1
+            self.conn.commit()
+            return n
+
+        if "subprojects" in parts:
+            report["подпроекты"] = copy_table("subprojects", "project_name=?", [src_name],
+                                              {"project_name": new_name})
+        if "specifications" in parts:
+            report["спецификация"] = copy_table("specifications", "project_id=?", [pid_src],
+                                                {"project_id": pid_new})
+        if "purchases" in parts:
+            report["закупки"] = copy_table("purchases", "project_id=?", [pid_src],
+                                           {"project_id": pid_new})
+        if "payments" in parts:
+            report["платежи"] = copy_table("payments", "project_id=?", [pid_src],
+                                           {"project_id": pid_new})
+        if "plan_fact" in parts:
+            report["план-факт"] = copy_table("plan_fact", "project_id=?", [pid_src],
+                                             {"project_id": pid_new, "parent_id": 0})
+        if "orders" in parts:
+            old_batches = [r["order_batch_id"] for r in self.conn.execute(
+                "SELECT DISTINCT order_batch_id FROM orders WHERE project_name=?", [src_name])]
+            total = 0
+            for ob in old_batches:
+                nb = self.get_next_order_batch_id() if hasattr(self, "get_next_order_batch_id") \
+                     else (self.conn.execute("SELECT IFNULL(MAX(order_batch_id),0)+1 n FROM orders")
+                           .fetchone()["n"])
+                rows = self.conn.execute("SELECT * FROM orders WHERE order_batch_id=?", [ob]).fetchall()
+                tcols = [r[1] for r in self.conn.execute("PRAGMA table_info(orders)")]
+                for r in rows:
+                    d = {k: r[k] for k in tcols if k != "id"}
+                    d["order_batch_id"] = nb
+                    d["project_name"] = new_name
+                    if reset_status:
+                        for k in ("received", "partial_received", "price_request"):
+                            if k in d:
+                                d[k] = 0
+                        for k in ("order_date", "payment_date", "receipt_date", "write_off_date",
+                                  "min_delivery_date", "max_delivery_date", "eta_date",
+                                  "confirm_date", "ship_date"):
+                            if k in d:
+                                d[k] = ""
+                        if "status" in d:
+                            d["status"] = ""
+                        if "item_status" in d:
+                            d["item_status"] = "Не заказан"
+                    kk = ", ".join(d.keys()); pp = ", ".join("?" for _ in d)
+                    self.conn.execute(f"INSERT INTO orders ({kk}) VALUES ({pp})", list(d.values()))
+                    total += 1
+            self.conn.commit()
+            report["позиции заказов"] = total
+        if as_template:
+            self.conn.execute("INSERT OR REPLACE INTO project_templates (name, source_project, created_at) "
+                              "VALUES (?,?,?)", (new_name, src_name,
+                                                 datetime.now().strftime("%d.%m.%Y %H:%M:%S")))
+            self.conn.commit()
+        return True, report
+
+    def clone_purchase_spec(self, spec_id, new_project_id=None, reset_payments=True):
+        """Копия счёта поставщика вместе с позициями."""
+        row = self.conn.execute("SELECT * FROM purchase_specifications WHERE id=?", (spec_id,)).fetchone()
+        if not row:
+            return None
+        cols = [r[1] for r in self.conn.execute("PRAGMA table_info(purchase_specifications)")]
+        d = {k: row[k] for k in cols if k != "id"}
+        if new_project_id:
+            d["project_id"] = int(new_project_id)
+        d["name"] = (d.get("name") or "Счёт") + " (копия)"
+        if reset_payments:
+            for k in ("fully_paid", "received"):
+                if k in d:
+                    d[k] = 0
+            for k in ("payment_date", "delivery_date"):
+                if k in d:
+                    d[k] = ""
+        kk = ", ".join(d.keys()); pp = ", ".join("?" for _ in d)
+        cur = self.conn.execute(f"INSERT INTO purchase_specifications ({kk}) VALUES ({pp})", list(d.values()))
+        nid = cur.lastrowid
+        icols = [r[1] for r in self.conn.execute("PRAGMA table_info(purchase_spec_items)")]
+        for r in self.conn.execute("SELECT * FROM purchase_spec_items WHERE spec_id=?", (spec_id,)):
+            dd = {k: r[k] for k in icols if k != "id"}
+            dd["spec_id"] = nid
+            kk2 = ", ".join(dd.keys()); pp2 = ", ".join("?" for _ in dd)
+            self.conn.execute(f"INSERT INTO purchase_spec_items ({kk2}) VALUES ({pp2})", list(dd.values()))
+        self.conn.commit()
+        return nid
+
+    def clone_order(self, batch_id, new_project=None):
+        """Копия заказа с позициями (даты и статусы сброшены)."""
+        rows = self.conn.execute("SELECT * FROM orders WHERE order_batch_id=?", (batch_id,)).fetchall()
+        if not rows:
+            return None
+        nb = self.conn.execute("SELECT IFNULL(MAX(order_batch_id),0)+1 n FROM orders").fetchone()["n"]
+        cols = [r[1] for r in self.conn.execute("PRAGMA table_info(orders)")]
+        for r in rows:
+            d = {k: r[k] for k in cols if k != "id"}
+            d["order_batch_id"] = nb
+            if new_project:
+                d["project_name"] = new_project
+            for k in ("received", "partial_received", "price_request"):
+                if k in d:
+                    d[k] = 0
+            for k in ("order_date", "payment_date", "receipt_date", "write_off_date",
+                      "min_delivery_date", "max_delivery_date", "eta_date", "confirm_date", "ship_date"):
+                if k in d:
+                    d[k] = ""
+            if "status" in d:
+                d["status"] = ""
+            if "item_status" in d:
+                d["item_status"] = "Не заказан"
+            kk = ", ".join(d.keys()); pp = ", ".join("?" for _ in d)
+            self.conn.execute(f"INSERT INTO orders ({kk}) VALUES ({pp})", list(d.values()))
+        self.conn.commit()
+        return nb
+
+    def get_templates(self):
+        self._ensure_extra_tables()
+        return self.conn.execute("SELECT * FROM project_templates ORDER BY name").fetchall()
     def _ensure_bom_tables(self):
         c = self.conn.cursor()
         c.execute("""CREATE TABLE IF NOT EXISTS bom_kits (
@@ -387,6 +807,7 @@ class DatabaseManager:
         self._ensure_indexes()
         self._ensure_fully_paid_triggers()   # после создания всех таблиц
         self._ensure_bom_tables()
+        self._ensure_extra_tables()
 
         # ================= Переписка (IMAP) =================
     def _ensure_mail_tables(self):

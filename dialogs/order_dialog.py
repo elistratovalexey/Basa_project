@@ -235,6 +235,9 @@ class OrderDialog(tk.Toplevel):
         af = ttk.Frame(self)
         af.pack(fill="x", padx=8, pady=4)
         ttk.Button(af, text="Импорт из файла (Excel/PDF)", command=self.import_from_file).pack(side=tk.LEFT, padx=4)
+        ttk.Button(af, text="Файлы позиции", command=self.item_files).pack(side=tk.LEFT, padx=4)
+        ttk.Button(af, text="Клонировать заказ", command=self.clone_this_order).pack(side=tk.LEFT, padx=4)
+        ttk.Button(af, text="Календарь поставщика", command=self.open_holidays).pack(side=tk.LEFT, padx=4)
         ttk.Button(af, text="Рассчитать даты", command=self.calculate_delivery_dates).pack(side=tk.LEFT, padx=4)
         ttk.Button(af, text="Комплектность", command=self.check_kits).pack(side=tk.LEFT, padx=4)
         ttk.Button(af, text="Дубли артикулов", command=self.show_duplicates).pack(side=tk.LEFT, padx=4)
@@ -1430,6 +1433,46 @@ class OrderDialog(tk.Toplevel):
             f"{self.project_name}:\n{where}\n\nПроверьте, не покупаете ли дважды.",
             parent=self)
 
+    # ================= ФАЙЛЫ / ПРАЗДНИКИ / КЛОН =================
+    def item_files(self):
+        if self.current_item_id is None:
+            messagebox.showwarning("Внимание", "Выберите позицию заказа!", parent=self)
+            return
+        try:
+            from dialogs.item_files_dialog import ItemFilesDialog
+        except ImportError as e:
+            messagebox.showerror("Вложения", f"Модуль недоступен:\n{e}", parent=self)
+            return
+        v = self.tree_items.item(self.tree_items.selection()[-1])["values"]
+        ItemFilesDialog(self, self.db_manager, "order_item", self.current_item_id,
+                        title=f"{v[1]} · {v[2]}", project_name=self.project_name)
+
+    def open_holidays(self):
+        try:
+            from dialogs.holidays_dialog import HolidaysDialog
+        except ImportError as e:
+            messagebox.showerror("Календарь", f"Модуль недоступен:\n{e}", parent=self)
+            return
+        dlg = HolidaysDialog(self, self.db_manager)
+        self.wait_window(dlg)
+
+    def clone_this_order(self):
+        if self.current_batch_id is None:
+            messagebox.showwarning("Внимание", "Выберите заказ!", parent=self)
+            return
+        if not hasattr(self.db_manager, "clone_order"):
+            messagebox.showerror("Клон", "Обновите database.py", parent=self)
+            return
+        if not messagebox.askyesno("Клонировать",
+                                   f"Создать копию заказа №{self.current_batch_id}?\n"
+                                   "Даты, оплаты и статусы будут сброшены.", parent=self):
+            return
+        nb = self.db_manager.clone_order(self.current_batch_id, self.project_name or None)
+        if nb:
+            self.load_batches()
+            self._log(f"Заказ №{self.current_batch_id} клонирован в №{nb}")
+            messagebox.showinfo("Готово", f"Создан заказ №{nb}", parent=self)
+
     def calculate_delivery_dates(self):
         self._set_topmost(True)
         try:
@@ -1465,6 +1508,40 @@ class OrderDialog(tk.Toplevel):
                                                            self.russian_holidays) - payment_date).days
                 return n
 
+            country = None
+            if hasattr(self.db_manager, "get_supplier_country"):
+                try:
+                    country = self.db_manager.get_supplier_country(
+                        self.combo_batch_supplier.get().strip())
+                except Exception:
+                    country = None
+            if country and hasattr(self.db_manager, "calc_date"):
+                base_pay = payment_date.strftime("%d.%m.%Y")
+                total = 0
+                terms_days = []
+                for i in self._items_rows(self.current_batch_id):
+                    t = i['delivery_term'] or 0
+                    if t > 0:
+                        dd = self.db_manager.calc_date(base_pay, t,
+                                                       i['delivery_unit'] or "Недели", country)
+                        pd_ = self.db_manager.pf_parse(dd)
+                        if pd_:
+                            terms_days.append((pd_ - payment_date).days)
+                mn = min(terms_days) if terms_days else 0
+                mx = max(terms_days) if terms_days else 0
+                d1 = self.db_manager.calc_date(base_pay, delivery_days, unit, country)
+                base_d = self.db_manager.pf_parse(d1) or payment_date
+                min_date = (base_d + timedelta(days=mn)).strftime("%d.%m.%Y")
+                max_date = (base_d + timedelta(days=mx)).strftime("%d.%m.%Y")
+                self.db_manager.update_order_batch(
+                    self.current_batch_id, self.entry_batch_date.get(),
+                    self.entry_batch_project.get(), pay, delivery_days, unit, min_date, max_date)
+                self._save_header_fields()
+                self._refresh_batches_keep_selection()
+                messagebox.showinfo("Успех",
+                    f"Даты рассчитаны по календарю «{country}»:\nMin: {min_date}\nMax: {max_date}",
+                    parent=self)
+                return
             total = to_days(delivery_days, unit)
             terms = [to_days(i['delivery_term'] or 0, i['delivery_unit'] or "Недели")
                      for i in self._items_rows(self.current_batch_id)
@@ -1756,6 +1833,13 @@ class OrderDialog(tk.Toplevel):
             if miss:
                 txt += f"   ·   ⚠ НЕКОМПЛЕКТ: {len(miss)} поз. (кнопка «Комплектность»)"
                 self.lbl_order_total.config(foreground="#b02a37")
+        except Exception:
+            pass
+        try:
+            nf = sum(self.db_manager.files_count("order_item", i["id"])
+                     for i in self._items_rows(self.current_batch_id))
+            if nf:
+                txt += f"   ·   📎 файлов: {nf}"
         except Exception:
             pass
         self.lbl_order_total.config(text=txt)

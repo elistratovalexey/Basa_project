@@ -100,6 +100,7 @@ class MainActivity : AppCompatActivity() {
             "Комплекты" to "bom",
             "Дубли" to "duplicates",
             "Поставщики" to "supplier_rating",
+            "Праздники" to "holidays",
             "Переписка" to "correspondence",
             "Номенклатура" to "nomenclature",
             "Справочники" to "directories"

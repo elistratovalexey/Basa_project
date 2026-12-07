@@ -159,6 +159,7 @@ class DatabaseHelper(private val context: Context) : SQLiteOpenHelper(context, "
             "bom" -> bomMissing(project)
             "duplicates" -> orderDuplicates(project)
             "supplier_rating" -> supplierRating(project)
+            "holidays" -> holidaysReport(null)
             else -> emptyList()
         }
         val q = search.trim().lowercase()
@@ -294,9 +295,37 @@ class DatabaseHelper(private val context: Context) : SQLiteOpenHelper(context, "
             rows("SELECT number, date, amount, currency, percent, paid FROM purchase_payments WHERE spec_id=? ORDER BY number", arrayOf(id.toString())) { p ->
                 sb.append("\n  💰 платёж №${p.i("number")} · ${p.s("date")} · ${fmtMoney(p.d("amount"))} ${p.s("currency")} · ${p.s("percent")}% · ${mark(p.i("paid"))}")
             }
+            // --- Вложения счёта и его позиций ---
+            var nFiles = 0
+            val own = itemFiles("purchase_spec", id)
+            if (own.isNotEmpty()) {
+                sb.append("\n\n📎 Вложения счёта (${own.size}):")
+                for (fl in own) {
+                    nFiles++
+                    sb.append("\n• ${fl.kind} · ${fl.title}")
+                    if (fl.url.isNotEmpty()) sb.append("\n  ${fl.url}")
+                    else sb.append("\n  файл на ПК${if (fl.size > 0) " · ${fl.size / 1024} КБ" else ""}")
+                    if (fl.note.isNotEmpty()) sb.append("\n  ${fl.note}")
+                }
+            }
+            rows("SELECT id, name FROM purchase_spec_items WHERE spec_id=? ORDER BY id",
+                 arrayOf(id.toString())) { pi ->
+                val pid2 = pi.i("id")
+                val pf = itemFiles("purchase_spec_item", pid2)
+                if (pf.isNotEmpty()) {
+                    sb.append("\n\n📎 Позиция №$pid2 · ${short(pi.s("name"), 30)} (${pf.size}):")
+                    for (fl in pf) {
+                        nFiles++
+                        sb.append("\n• ${fl.kind} · ${fl.title}")
+                        if (fl.url.isNotEmpty()) sb.append("\n  ${fl.url}")
+                        else sb.append("\n  файл на ПК${if (fl.size > 0) " · ${fl.size / 1024} КБ" else ""}")
+                    }
+                }
+            }
             if (c.s("note").isNotEmpty()) sb.append("\nПримечание: ${c.s("note")}")
             out.add(TabRecord(
-                "Счёт №$id · ${short(c.s("supplier"), 20)} · ${fmtMoney(c.d("total"))} ${c.s("currency")} · ${if (c.i("fully_paid") == 1) "✓" else "—"}",
+                "Счёт №$id · ${short(c.s("supplier"), 20)} · ${fmtMoney(c.d("total"))} ${c.s("currency")} · ${if (c.i("fully_paid") == 1) "✓" else "—"}" +
+                    (if (nFiles > 0) " · 📎$nFiles" else ""),
                 sb.toString(),
                 if (c.i("fully_paid") == 1) 0xFFD9EAD3L else 0L
             ))
@@ -1015,6 +1044,180 @@ class DatabaseHelper(private val context: Context) : SQLiteOpenHelper(context, "
                 sb.toString(), color))
         }
         if (out.isEmpty()) out.add(TabRecord("Нет данных", "В базе нет заказов с поставщиками"))
+        return out
+    }
+
+
+    // ================= ВЛОЖЕНИЯ / КАЛЕНДАРЬ ПОСТАВЩИКА =================
+    data class ItemFile(val id: Int, val kind: String, val title: String,
+                        val path: String, val url: String, val size: Int,
+                        val added: String, val note: String)
+
+    fun itemFiles(entity: String, entityId: Int): List<ItemFile> {
+        val out = mutableListOf<ItemFile>()
+        if (!isDatabaseReady() || !tableExists("item_files")) return out
+        rows("SELECT id, kind, title, path, url, size, added_at, note FROM item_files " +
+             "WHERE entity=? AND entity_id=? ORDER BY kind, id",
+             arrayOf(entity, entityId.toString())) { c ->
+            out.add(ItemFile(c.i("id"), c.s("kind"), c.s("title"), c.s("path"), c.s("url"),
+                             c.i("size"), c.s("added_at"), c.s("note")))
+        }
+        return out
+    }
+
+    fun filesCount(entity: String, entityId: Int): Int = itemFiles(entity, entityId).size
+
+    fun supplierCountry(supplier: String): String {
+        val sup = supplier.trim()
+        if (!isDatabaseReady() || sup.isEmpty()) return "Россия"
+        if (tableExists("supplier_country")) {
+            var found = ""
+            rows("SELECT country FROM supplier_country WHERE supplier=?", arrayOf(sup)) { c ->
+                found = c.s("country")
+            }
+            if (found.isNotEmpty()) return found
+        }
+        val low = sup.lowercase()
+        return when {
+            listOf("китай", "china", "co.,ltd", "co., ltd", "shenzhen", "shanghai")
+                .any { low.contains(it) } -> "Китай"
+            listOf("turkey", "türkiye", "турци", " san. ", " tic. ", "a.ş")
+                .any { low.contains(it) } -> "Турция"
+            listOf("gmbh", "герман", "germany", " ag ", "siemens", "festo")
+                .any { low.contains(it) } -> "Германия"
+            else -> "Россия"
+        }
+    }
+
+    private fun holidaySet(country: String): Set<String> {
+        val out = HashSet<String>()
+        if (!isDatabaseReady() || !tableExists("supplier_holidays")) return out
+        rows("SELECT date FROM supplier_holidays WHERE country=?", arrayOf(country)) { c ->
+            val d = c.s("date").trim()
+            if (d.isNotEmpty()) out.add(d)
+        }
+        return out
+    }
+
+    fun isWorkday(d: Date, country: String): Boolean {
+        val cal = Calendar.getInstance(); cal.time = d
+        val dow = cal.get(Calendar.DAY_OF_WEEK)
+        if (dow == Calendar.SATURDAY || dow == Calendar.SUNDAY) return false
+        val hs = holidaySet(country)
+        val short = SimpleDateFormat("dd.MM", Locale.getDefault()).format(d)
+        val full = SimpleDateFormat("dd.MM.yyyy", Locale.getDefault()).format(d)
+        return short !in hs && full !in hs
+    }
+
+    /** Срок с учётом выходных и праздников страны поставщика. */
+    fun calcDateCountry(baseStr: String?, term: Int, unit: String?, country: String): String {
+        val base = parseDate(baseStr) ?: return ""
+        if (term <= 0) return ""
+        val cal = Calendar.getInstance(); cal.time = base
+        when (unit) {
+            "Недели" -> cal.add(Calendar.DAY_OF_MONTH, term * 7)
+            "Месяцы" -> cal.add(Calendar.MONTH, term)
+            "Рабочие дни" -> {
+                var added = 0; var guard = 0
+                while (added < term && guard < 5000) {
+                    cal.add(Calendar.DAY_OF_MONTH, 1)
+                    if (isWorkday(cal.time, country)) added++
+                    guard++
+                }
+            }
+            else -> cal.add(Calendar.DAY_OF_MONTH, term)
+        }
+        var guard = 0
+        while (!isWorkday(cal.time, country) && guard < 60) {
+            cal.add(Calendar.DAY_OF_MONTH, 1); guard++
+        }
+        return SimpleDateFormat("dd.MM.yyyy", Locale.getDefault()).format(cal.time)
+    }
+
+    /** Пересчёт дат заказа по календарю поставщика: min/max с учётом праздников. */
+    fun orderDatesByCountry(b: OrderBatch): String {
+        val country = supplierCountry(b.supplier)
+        val base = b.paymentDate.ifEmpty { b.orderDate }
+        if (base.isEmpty()) return "Календарь «$country»: нет даты оплаты/заказа для расчёта"
+        val items = getOrderItems(b.batchId)
+        val terms = items.filter { it.deliveryTerm > 0 }
+        val sb = StringBuilder("Календарь поставщика: $country\n")
+        val deliveryEnd = calcDateCountry(base, b.deliveryDays, b.deliveryUnit, country)
+        sb.append("Доставка ${b.deliveryDays} ${b.deliveryUnit} от $base → ${deliveryEnd.ifEmpty { "—" }}\n")
+        if (terms.isEmpty()) {
+            sb.append("Сроки позиций не заданы")
+            return sb.toString()
+        }
+        val ends = terms.mapNotNull { item ->
+            val d = calcDateCountry(base, item.deliveryTerm, item.deliveryUnit, country)
+            parseDate(d)?.let { it to item }
+        }
+        if (ends.isEmpty()) return sb.toString()
+        val mn = ends.minByOrNull { it.first.time }!!
+        val mx = ends.maxByOrNull { it.first.time }!!
+        sb.append("Min по календарю: ${fmtDate(mn.first)} (${short(mn.second.article, 18)})\n")
+        sb.append("Max по календарю: ${fmtDate(mx.first)} (${short(mx.second.article, 18)})\n")
+        val planMax = parseDate(b.maxDate)
+        if (planMax != null) {
+            val shift = daysBetween(mx.first, planMax)
+            if (shift != 0) sb.append("Сдвиг к плану: ${if (shift > 0) "+" else ""}$shift дн " +
+                                      "(праздники и выходные $country)")
+            else sb.append("Совпадает с планом")
+        }
+        return sb.toString()
+    }
+
+    fun holidaysReport(country: String?): List<TabRecord> {
+        val out = mutableListOf<TabRecord>()
+        if (!isDatabaseReady() || !tableExists("supplier_holidays")) {
+            return listOf(TabRecord("Календарь не заполнен",
+                "Заполняется в Windows: ЗАКАЗЫ → «Календарь поставщика».\n" +
+                "После заполнения синхронизируйте базу."))
+        }
+        val byCountry = LinkedHashMap<String, MutableList<Pair<String, String>>>()
+        val where = if (country != null) "WHERE country=?" else ""
+        val args = if (country != null) arrayOf(country) else emptyArray()
+        rows("SELECT country, date, name FROM supplier_holidays $where ORDER BY country, date", args) { c ->
+            byCountry.getOrPut(c.s("country")) { mutableListOf() }.add(c.s("date") to c.s("name"))
+        }
+        val today = Calendar.getInstance().apply {
+            set(Calendar.HOUR_OF_DAY, 0); set(Calendar.MINUTE, 0)
+            set(Calendar.SECOND, 0); set(Calendar.MILLISECOND, 0)
+        }.time
+        for ((cn, list) in byCountry) {
+            val sb = StringBuilder("Страна: $cn\nПраздников: ${list.size}\n")
+            sb.append("\nБлижайшие нерабочие дни (30 дней вперёд):")
+            var shown = 0
+            val cal = Calendar.getInstance(); cal.time = today
+            for (i in 0..30) {
+                val d = cal.time
+                if (!isWorkday(d, cn)) {
+                    val key = SimpleDateFormat("dd.MM", Locale.getDefault()).format(d)
+                    val full = SimpleDateFormat("dd.MM.yyyy", Locale.getDefault()).format(d)
+                    val nm = list.firstOrNull { it.first == key || it.first == full }?.second
+                        ?: "выходной"
+                    sb.append("\n• $full · $nm")
+                    shown++
+                }
+                cal.add(Calendar.DAY_OF_MONTH, 1)
+            }
+            if (shown == 0) sb.append("\n(нет)")
+            sb.append("\n\nВсе даты:")
+            for ((d, nm) in list) sb.append("\n• $d · $nm")
+            sb.append("\n\nДД.ММ — ежегодно, полная дата — только в этом году.")
+            out.add(TabRecord("$cn · ${list.size} праздников", sb.toString()))
+        }
+        if (out.isEmpty()) out.add(TabRecord("Нет данных", "Праздники не заданы"))
+        else {
+            val sups = LinkedHashMap<String, String>()
+            rows("SELECT DISTINCT supplier FROM orders WHERE supplier IS NOT NULL AND supplier!=''") { c ->
+                val sup = c.s("supplier")
+                sups[sup] = supplierCountry(sup)
+            }
+            val sb = StringBuilder("Страна поставщика (влияет на расчёт сроков):")
+            for ((sup, cn) in sups) sb.append("\n• $sup → $cn")
+            out.add(0, TabRecord("🌍 Поставщики и страны (${sups.size})", sb.toString()))
+        }
         return out
     }
 
