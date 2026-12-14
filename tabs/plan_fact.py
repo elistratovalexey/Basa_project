@@ -23,6 +23,97 @@ def _num(v, d=0.0):
 
 
 class PlanFactTab(BaseTab):
+    # ================= ЗАВИСИМОСТИ СРОКОВ =================
+    def open_pf_links(self):
+        try:
+            from dialogs.pf_links_dialog import PfLinksDialog
+        except ImportError as e:
+            messagebox.showerror("Зависимости", "Модуль недоступен: " + str(e))
+            return
+        proj = getattr(self.app, "current_project", "") or ""
+        try:
+            pid = self.db_manager.get_project_id(proj)
+        except Exception:
+            pid = None
+        if not pid:
+            messagebox.showwarning("Внимание", "Выберите проект!")
+            return
+        cur = None
+        try:
+            _p, row = self._pid_row()
+            if row:
+                cur = row["id"]
+        except Exception:
+            pass
+        PfLinksDialog(self.root, self.db_manager, pid, proj, cur, on_changed=self._after_links)
+
+    def _after_links(self):
+        for meth in ("load_records", "load_rows", "refresh", "load_plan_fact"):
+            fn = getattr(self, meth, None)
+            if callable(fn):
+                try:
+                    fn()
+                except Exception:
+                    pass
+                break
+
+    def link_selected_fs(self):
+        NL = chr(10)
+        tree = getattr(self, "tree", None)
+        if tree is None:
+            messagebox.showwarning("Внимание", "Таблица работ не найдена")
+            return
+        sel = tree.selection()
+        if len(sel) < 2:
+            messagebox.showinfo("Связать FS", "Выделите ДВЕ или более работы (Ctrl+клик)," + NL +
+                                "затем нажмите «Связать FS».")
+            return
+        proj = getattr(self.app, "current_project", "") or ""
+        pid = self.db_manager.get_project_id(proj)
+        c = self.db_manager.conn
+        ids = []
+        for iid in sel:
+            wid = None
+            try:
+                wid = int(self._row_id[iid])
+            except Exception:
+                try:
+                    num = int(str(tree.item(iid)["values"][0]).strip())
+                    r = c.execute("SELECT id FROM plan_fact WHERE project_id=? AND number=?",
+                                  (pid, num)).fetchone()
+                    if r:
+                        wid = r["id"]
+                except Exception:
+                    pass
+            if wid:
+                ids.append(wid)
+        if len(ids) < 2:
+            messagebox.showwarning("Внимание", "Не удалось определить работы")
+            return
+        c.execute("""CREATE TABLE IF NOT EXISTS plan_fact_links (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, project_id INTEGER NOT NULL,
+            work_id INTEGER NOT NULL, depends_on INTEGER NOT NULL,
+            link_type TEXT DEFAULT 'FS', lag_days INTEGER DEFAULT 0)""")
+        n = 0
+        for prev, cur in zip(ids, ids[1:]):
+            if c.execute("SELECT id FROM plan_fact_links WHERE project_id=? AND work_id=? "
+                         "AND depends_on=?", (pid, cur, prev)).fetchone():
+                continue
+            c.execute("INSERT INTO plan_fact_links (project_id,work_id,depends_on,link_type,lag_days) "
+                      "VALUES (?,?,?,'FS',0)", (pid, cur, prev))
+            n += 1
+        c.commit()
+        try:
+            self.db_manager.pf_recalc_schedule(pid)
+        except Exception:
+            pass
+        self._after_links()
+        try:
+            self.app.log_action("План-Факт: связано FS " + str(n) + " пар")
+        except Exception:
+            pass
+        messagebox.showinfo("Готово", "Создано зависимостей FS: " + str(n) + NL + "График пересчитан.")
+
     def __init__(self, app, parent):
         super().__init__(app, parent)
         self._current_number = None
@@ -299,6 +390,10 @@ class PlanFactTab(BaseTab):
 
     # ==================================================================
     def load_records(self):
+        try:
+            self.tree.configure(selectmode="extended")
+        except Exception:
+            pass
         for i in self.tree.get_children():
             self.tree.delete(i)
         self._row_num = {}
