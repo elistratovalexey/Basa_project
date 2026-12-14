@@ -53,7 +53,7 @@ class PlanFactTab(BaseTab):
                           ("База статусов", self.open_work_statuses),
                           ("База ответственных", self.open_responsibles),
                           ("База причин", self.open_delay_reasons),
-                          ("Ганта", self.open_gantt), ("Экспорт", self.export),
+                          ("Ганта", self.open_gantt), ("Письмо", self.send_report_email), ("Экспорт", self.export),
                           ("Очистить форму", self.clear_form)):
             ttk.Button(top2, text=text, command=cmd).pack(side=tk.LEFT, padx=2)
         self.lbl_notify = ttk.Label(top2, text="", foreground="#b02a37")
@@ -687,6 +687,24 @@ class PlanFactTab(BaseTab):
                           [[n["number"], n["name"], n["responsible"], n["text"]] for n in notes],
                           highlight=lambda row: "ПРОСРОЧКА" in str(row[3]) or "🔒" in str(row[3])
                           or "напоминание" in str(row[3]))
+
+    def send_report_email(self):
+        """Письмо по выбранной работе: тема — проект/наименование/плановые даты."""
+        pid, row = self._pid_row()
+        if not row:
+            messagebox.showwarning("Внимание", "Выберите работу в таблице!")
+            return
+        try:
+            from mail_send import build_work_report, get_report_email, ReportMailDialog
+        except ImportError as e:
+            messagebox.showerror("Почта", f"Модуль отправки недоступен:\n{e}")
+            return
+        try:
+            mm = self.db_manager.pf_metrics(pid)["rows"].get(row["id"], {})
+        except Exception:
+            mm = {}
+        subject, body = build_work_report(self.db_manager, self.app.current_project, row, mm)
+        ReportMailDialog(self.root, self.app, subject, body, get_report_email())
 
     def open_gantt(self):
         pid = self._need_pid()

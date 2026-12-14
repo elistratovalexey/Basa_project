@@ -3,6 +3,22 @@ plugins {
     id("org.jetbrains.kotlin.android")
 }
 
+val basaVer: Pair<String, Int> = run {
+    val f = rootProject.file("version.json")
+    if (f.exists()) {
+        try {
+            @Suppress("UNCHECKED_CAST")
+            val m = groovy.json.JsonSlurper().parseText(f.readText()) as Map<*, *>
+            val v = (m["version"] as? String) ?: "1.9.0"
+            val b = (m["build"] as? Number)?.toInt() ?: 1
+            v to b
+        } catch (e: Exception) { "1.9.0" to 1 }
+    } else {
+        val code = System.getenv("VERSION_CODE")?.toIntOrNull() ?: 1
+        (System.getenv("VERSION_NAME") ?: "1.9.$code") to code
+    }
+}
+
 android {
     namespace = "com.elistratov.basaproject"
     compileSdk = 34
@@ -11,8 +27,8 @@ android {
         applicationId = "com.elistratov.basaproject"
         minSdk = 24
         targetSdk = 34
-        versionCode = (System.getenv("VERSION_CODE")?.toIntOrNull() ?: 1)
-        versionName = "1.0." + (System.getenv("VERSION_CODE") ?: "1")
+        versionCode = basaVer.second
+        versionName = basaVer.first
     }
 
     signingConfigs {

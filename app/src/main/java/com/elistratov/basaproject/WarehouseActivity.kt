@@ -189,17 +189,22 @@ class WarehouseActivity : AppCompatActivity() {
         }
         val titles = rows.map { r ->
             when (m) {
-                0 -> "${r["cell_code"] ?: "—"} · ${r["name"]} · ${r["qty"]} ${unitFor(r["name"] ?: "")}"
+                0 -> "${r["cell_code"] ?: "—"} · ${r["name"]} · ${r["qty"]} ${unitFor(r["name"] ?: "")}" +
+                 (if (!r["barcode"].isNullOrEmpty()) "\n🔢 ${r["barcode"]}" else "")
                 1 -> "${r["code"]} · ${r["barcode"] ?: ""}"
                 else -> "${r["name"]} · ${r["article"] ?: ""} · ${r["unit"] ?: "шт"}"
             }
         }
         adapter.clear(); adapter.addAll(titles); adapter.notifyDataSetChanged()
         val st = q("SELECT COUNT(*) n, IFNULL(SUM(qty),0) q, COUNT(DISTINCT cell_id) c FROM warehouse_items").firstOrNull()
-        stats.text = "Позиций ${st?.get("n") ?: 0} · всего ${st?.get("q") ?: 0} · ячеек ${st?.get("c") ?: 0} · показано ${rows.size}"
+        val shownQty = if (m == 0) rows.sumOf { it["qty"]?.replace(",", ".")?.toDoubleOrNull() ?: 0.0 } else 0.0
+     stats.text = "Позиций ${st?.get("n") ?: 0} · всего ${st?.get("q") ?: 0} · ячеек ${st?.get("c") ?: 0} · показано ${rows.size}" +
+         (if (m == 0) " · в выборке ${fmtQty(shownQty)}" else "")
     }
 
-    private fun unitFor(name: String): String =
+    private fun fmtQty(v: Double): String = if (v == v.toLong().toDouble()) v.toLong().toString() else v.toString()
+
+ private fun unitFor(name: String): String =
         q("SELECT unit FROM warehouse_names WHERE name=?", arrayOf(name)).firstOrNull()?.get("unit") ?: "шт"
 
     private fun editDialog(row: Map<String, String>?) {

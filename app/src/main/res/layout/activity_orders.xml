@@ -17,4 +17,5 @@
         
         <TextView android:id="@+id/tvOrdersResult" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="16dp" android:textIsSelectable="true" android:fontFamily="monospace"/>
     </LinearLayout>
+    app:tabMode="scrollable"
 </ScrollView>

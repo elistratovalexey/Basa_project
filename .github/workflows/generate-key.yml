@@ -14,6 +14,7 @@ jobs:
           distribution: 'temurin'
 
       - name: Generate keystore
+        shell: bash
         run: |
           PASS=$(openssl rand -hex 16)
           keytool -genkeypair -v \

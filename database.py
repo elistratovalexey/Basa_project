@@ -1,3 +1,5 @@
+import shutil
+import hashlib
 import sqlite3
 import os
 import glob
@@ -63,6 +65,710 @@ def sync_purchase_payment_flags(self, project_name=None):
 
 
 class DatabaseManager:
+    # ================= КОМПЛЕКТЫ (BOM), ДУБЛИ, РЕЙТИНГ =================
+    # ============ ВЛОЖЕНИЯ / OCR / ПРАЗДНИКИ / КЛОНИРОВАНИЕ ============
+    FILE_KINDS = ("Счёт", "Фото приёмки", "Паспорт", "КП", "Чертёж",
+                  "Накладная", "Упаковочный лист", "Прочее")
+    COUNTRIES = ("Россия", "Китай", "Турция", "Германия", "Италия", "США", "Прочее")
+
+    def _ensure_extra_tables(self):
+        c = self.conn.cursor()
+        c.execute("""CREATE TABLE IF NOT EXISTS item_files (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            entity TEXT NOT NULL,
+            entity_id INTEGER NOT NULL,
+            kind TEXT DEFAULT 'Прочее',
+            title TEXT DEFAULT '',
+            path TEXT DEFAULT '',
+            url TEXT DEFAULT '',
+            sha256 TEXT DEFAULT '',
+            size INTEGER DEFAULT 0,
+            project_name TEXT DEFAULT '',
+            added_at TEXT DEFAULT '',
+            note TEXT DEFAULT '')""")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_files_entity ON item_files(entity, entity_id)")
+        c.execute("""CREATE TABLE IF NOT EXISTS supplier_holidays (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            country TEXT NOT NULL,
+            date TEXT NOT NULL,
+            name TEXT DEFAULT '',
+            UNIQUE(country, date))""")
+        c.execute("""CREATE TABLE IF NOT EXISTS supplier_country (
+            supplier TEXT PRIMARY KEY,
+            country TEXT DEFAULT 'Россия')""")
+        c.execute("""CREATE TABLE IF NOT EXISTS project_templates (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT UNIQUE NOT NULL,
+            source_project TEXT DEFAULT '',
+            created_at TEXT DEFAULT '')""")
+        self.conn.commit()
+        self._seed_holidays()
+
+    # ---------- 1. Вложения ----------
+    def entity_dir(self, project_name, entity, entity_id):
+        """Папка проекта для файлов сущности."""
+        try:
+            from paths import DATA_DIR
+            base = DATA_DIR
+        except Exception:
+            base = os.path.dirname(os.path.abspath(self.db_path)) if hasattr(self, "db_path") else "."
+        safe = re.sub(r'[^\w\- ]', '_', str(project_name or "Без проекта")).strip() or "Без проекта"
+        d = os.path.join(base, "files", safe, str(entity), str(entity_id))
+        os.makedirs(d, exist_ok=True)
+        return d
+
+    def get_item_files(self, entity, entity_id):
+        self._ensure_extra_tables()
+        return self.conn.execute(
+            "SELECT * FROM item_files WHERE entity=? AND entity_id=? ORDER BY kind, id",
+            (entity, int(entity_id))).fetchall()
+
+    def add_item_file(self, entity, entity_id, kind, src_path=None, url=None,
+                      title=None, note="", project_name=""):
+        """Файл копируется в папку проекта; ссылка сохраняется как есть."""
+        self._ensure_extra_tables()
+        path, size, digest, name = "", 0, "", (title or "").strip()
+        if src_path:
+            if not os.path.isfile(src_path):
+                return False, "Файл не найден"
+            d = self.entity_dir(project_name, entity, entity_id)
+            base = os.path.basename(src_path)
+            dst = os.path.join(d, base)
+            stem, ext = os.path.splitext(base)
+            n = 1
+            while os.path.exists(dst):
+                dst = os.path.join(d, f"{stem}_{n}{ext}"); n += 1
+            shutil.copy2(src_path, dst)
+            path = dst
+            size = os.path.getsize(dst)
+            h = hashlib.sha256()
+            with open(dst, "rb") as f:
+                for chunk in iter(lambda: f.read(1 << 20), b""):
+                    h.update(chunk)
+            digest = h.hexdigest()
+            if not name:
+                name = base
+        elif url:
+            url = url.strip()
+            if not name:
+                name = url.rsplit("/", 1)[-1] or url
+        else:
+            return False, "Нужен файл или ссылка"
+        self.conn.execute("""INSERT INTO item_files
+            (entity, entity_id, kind, title, path, url, sha256, size, project_name, added_at, note)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+            (entity, int(entity_id), kind or "Прочее", name, path, url or "", digest, size,
+             project_name or "", datetime.now().strftime("%d.%m.%Y %H:%M:%S"), note))
+        self.conn.commit()
+        return True, path or url
+
+    def delete_item_file(self, fid, remove_file=False):
+        r = self.conn.execute("SELECT path FROM item_files WHERE id=?", (fid,)).fetchone()
+        if remove_file and r and r["path"] and os.path.isfile(r["path"]):
+            try:
+                os.remove(r["path"])
+            except OSError:
+                pass
+        self.conn.execute("DELETE FROM item_files WHERE id=?", (fid,))
+        self.conn.commit()
+
+    def files_count(self, entity, entity_id):
+        self._ensure_extra_tables()
+        return self.conn.execute("SELECT COUNT(*) c FROM item_files WHERE entity=? AND entity_id=?",
+                                 (entity, int(entity_id))).fetchone()["c"]
+
+    # ---------- 3. Праздники поставщика ----------
+    def _seed_holidays(self):
+        if self.conn.execute("SELECT COUNT(*) c FROM supplier_holidays").fetchone()["c"]:
+            return
+        # Плавающие даты (лунный Новый год, Рамазан, Курбан) — ориентировочно,
+        # уточните по производственному календарю поставщика.
+        data = {
+            "Китай": [("01.01", "Новый год"), ("01.05", "День труда"),
+                      ("01.10", "День образования КНР"), ("02.10", "Золотая неделя"),
+                      ("03.10", "Золотая неделя"), ("04.10", "Золотая неделя"),
+                      ("05.10", "Золотая неделя"), ("06.10", "Золотая неделя"),
+                      ("07.10", "Золотая неделя"),
+                      ("17.02.2026", "Чуньцзе (Новый год по лунному календарю)"),
+                      ("18.02.2026", "Чуньцзе"), ("19.02.2026", "Чуньцзе"),
+                      ("20.02.2026", "Чуньцзе"), ("21.02.2026", "Чуньцзе"),
+                      ("06.02.2027", "Чуньцзе"), ("07.02.2027", "Чуньцзе"),
+                      ("08.02.2027", "Чуньцзе"), ("09.02.2027", "Чуньцзе")],
+            "Турция": [("01.01", "Новый год"), ("23.04", "День детей и суверенитета"),
+                       ("01.05", "День труда"), ("19.05", "День молодёжи"),
+                       ("15.07", "День демократии"), ("30.08", "День победы"),
+                       ("29.10", "День республики"),
+                       ("20.03.2026", "Рамазан-байрам"), ("21.03.2026", "Рамазан-байрам"),
+                       ("22.03.2026", "Рамазан-байрам"),
+                       ("27.05.2026", "Курбан-байрам"), ("28.05.2026", "Курбан-байрам"),
+                       ("29.05.2026", "Курбан-байрам"), ("30.05.2026", "Курбан-байрам"),
+                       ("09.03.2027", "Рамазан-байрам"), ("10.03.2027", "Рамазан-байрам"),
+                       ("16.05.2027", "Курбан-байрам"), ("17.05.2027", "Курбан-байрам"),
+                       ("18.05.2027", "Курбан-байрам")],
+            "Германия": [("01.01", "Neujahr"), ("01.05", "Tag der Arbeit"),
+                         ("03.10", "Tag der Deutschen Einheit"),
+                         ("25.12", "1. Weihnachtstag"), ("26.12", "2. Weihnachtstag"),
+                         ("03.04.2026", "Karfreitag"), ("06.04.2026", "Ostermontag"),
+                         ("14.05.2026", "Christi Himmelfahrt"), ("25.05.2026", "Pfingstmontag"),
+                         ("26.03.2027", "Karfreitag"), ("29.03.2027", "Ostermontag"),
+                         ("06.05.2027", "Christi Himmelfahrt"), ("17.05.2027", "Pfingstmontag")],
+        }
+        for country, rows in data.items():
+            for d, nm in rows:
+                self.conn.execute("INSERT OR IGNORE INTO supplier_holidays (country, date, name) "
+                                  "VALUES (?,?,?)", (country, d, nm))
+        self.conn.commit()
+
+    def get_holidays(self, country=None):
+        self._ensure_extra_tables()
+        if country:
+            return self.conn.execute("SELECT * FROM supplier_holidays WHERE country=? ORDER BY date",
+                                     (country,)).fetchall()
+        return self.conn.execute("SELECT * FROM supplier_holidays ORDER BY country, date").fetchall()
+
+    def add_holiday(self, country, date, name=""):
+        try:
+            self.conn.execute("INSERT OR REPLACE INTO supplier_holidays (country, date, name) "
+                              "VALUES (?,?,?)", (country, (date or "").strip(), name))
+            self.conn.commit()
+            return True
+        except sqlite3.Error:
+            return False
+
+    def delete_holiday(self, hid):
+        self.conn.execute("DELETE FROM supplier_holidays WHERE id=?", (hid,))
+        self.conn.commit()
+
+    def get_supplier_country(self, supplier):
+        self._ensure_extra_tables()
+        r = self.conn.execute("SELECT country FROM supplier_country WHERE supplier=?",
+                              ((supplier or "").strip(),)).fetchone()
+        if r:
+            return r["country"]
+        s = (supplier or "").lower()
+        if any(k in s for k in ("китай", "china", "co.,ltd", "co., ltd", "shenzhen", "shanghai")):
+            return "Китай"
+        if any(k in s for k in ("turkey", "türkiye", "турци", " san. ", " tic. ", "a.ş", "as.")):
+            return "Турция"
+        if any(k in s for k in ("gmbh", "герман", "germany", " ag ", "siemens", "festo")):
+            return "Германия"
+        return "Россия"
+
+    def set_supplier_country(self, supplier, country):
+        self._ensure_extra_tables()
+        self.conn.execute("INSERT OR REPLACE INTO supplier_country (supplier, country) VALUES (?,?)",
+                          ((supplier or "").strip(), country))
+        self.conn.commit()
+
+    def _holiday_set(self, country):
+        out = set()
+        for r in self.get_holidays(country):
+            d = (r["date"] or "").strip()
+            if len(d) == 5:                     # ДД.ММ — ежегодно
+                out.add(d)
+            else:
+                dt = self.pf_parse(d) if hasattr(self, "pf_parse") else None
+                if dt:
+                    out.add(dt.strftime("%d.%m.%Y"))
+        return out
+
+    def is_workday(self, d, country="Россия"):
+        weekend = {5, 6}                        # сб, вс — для всех перечисленных стран
+        if d.weekday() in weekend:
+            return False
+        hs = self._holiday_set(country)
+        return d.strftime("%d.%m") not in hs and d.strftime("%d.%m.%Y") not in hs
+
+    def calc_date(self, base_str, term, unit, country="Россия", roll_forward=True):
+        """Срок с учётом календаря страны поставщика."""
+        base = self.pf_parse(base_str) if hasattr(self, "pf_parse") else None
+        if base is None or not term:
+            return ""
+        n = int(float(term))
+        if n <= 0:
+            return ""
+        u = unit or "Календарные дни"
+        if u == "Рабочие дни":
+            d = base
+            added = 0
+            guard = 0
+            while added < n and guard < 5000:
+                d += timedelta(days=1)
+                if self.is_workday(d, country):
+                    added += 1
+                guard += 1
+        elif u == "Недели":
+            d = base + timedelta(days=7 * n)
+        elif u == "Месяцы":
+            y, m = base.year + (base.month - 1 + n) // 12, (base.month - 1 + n) % 12 + 1
+            day = min(base.day, [31, 29 if y % 4 == 0 and (y % 100 != 0 or y % 400 == 0) else 28,
+                                 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][m - 1])
+            d = base.replace(year=y, month=m, day=day)
+        else:
+            d = base + timedelta(days=n)
+        if roll_forward:
+            guard = 0
+            while not self.is_workday(d, country) and guard < 60:
+                d += timedelta(days=1); guard += 1
+        return d.strftime("%d.%m.%Y")
+
+    # ---------- 4. Клонирование ----------
+    def clone_project(self, src_name, new_name, parts=None, reset_status=True,
+                      shift_days=0, as_template=False):
+        """Копия проекта. parts: specifications, purchases, orders, plan_fact, payments, subprojects."""
+        src_name = (src_name or "").strip(); new_name = (new_name or "").strip()
+        if not src_name or not new_name:
+            return False, "Нужны имя источника и новое имя"
+        if self.get_project_id(new_name):
+            return False, "Проект с таким именем уже есть"
+        parts = set(parts or ("specifications", "purchases", "orders", "plan_fact", "subprojects"))
+        pid_src = self.get_project_id(src_name)
+        if not pid_src:
+            return False, "Исходный проект не найден"
+        row = self.conn.execute("SELECT * FROM projects WHERE id=?", (pid_src,)).fetchone()
+        cols = [r[1] for r in self.conn.execute("PRAGMA table_info(projects)")]
+        data = {k: row[k] for k in cols if k not in ("id", "name")}
+        if "folder_path" in data and data["folder_path"]:
+            data["folder_path"] = str(data["folder_path"]).rstrip("\\/") + "_" + new_name
+        keys = ", ".join(["name"] + list(data.keys()))
+        ph = ", ".join("?" for _ in range(len(data) + 1))
+        cur = self.conn.execute(f"INSERT INTO projects ({keys}) VALUES ({ph})",
+                                [new_name] + list(data.values()))
+        pid_new = cur.lastrowid
+        self.conn.commit()
+        report = {}
+
+        def copy_table(table, where, args, mapping):
+            rows = self.conn.execute(f"SELECT * FROM {table} WHERE {where}", args).fetchall()
+            if not rows:
+                return 0
+            tcols = [r[1] for r in self.conn.execute(f"PRAGMA table_info({table})")]
+            n = 0
+            for r in rows:
+                d = {k: r[k] for k in tcols if k != "id"}
+                d.update(mapping)
+                if reset_status:
+                    for k in ("received", "ordered", "in_order", "paid", "fully_paid",
+                              "partial_received", "price_request"):
+                        if k in d:
+                            d[k] = 0
+                    for k in ("receipt_date", "order_date", "payment_date", "delivery_date",
+                              "start_fact", "end_fact", "eta_date", "confirm_date", "ship_date"):
+                        if k in d:
+                            d[k] = ""
+                    if "status" in d:
+                        d["status"] = ""
+                if shift_days:
+                    for k in ("start_plan", "end_plan", "contract_date", "remind_date"):
+                        if k in d and d[k]:
+                            dt = self.pf_parse(d[k])
+                            if dt:
+                                d[k] = (dt + timedelta(days=shift_days)).strftime("%d.%m.%Y")
+                kk = ", ".join(d.keys()); pp = ", ".join("?" for _ in d)
+                self.conn.execute(f"INSERT INTO {table} ({kk}) VALUES ({pp})", list(d.values()))
+                n += 1
+            self.conn.commit()
+            return n
+
+        if "subprojects" in parts:
+            report["подпроекты"] = copy_table("subprojects", "project_name=?", [src_name],
+                                              {"project_name": new_name})
+        if "specifications" in parts:
+            report["спецификация"] = copy_table("specifications", "project_id=?", [pid_src],
+                                                {"project_id": pid_new})
+        if "purchases" in parts:
+            report["закупки"] = copy_table("purchases", "project_id=?", [pid_src],
+                                           {"project_id": pid_new})
+        if "payments" in parts:
+            report["платежи"] = copy_table("payments", "project_id=?", [pid_src],
+                                           {"project_id": pid_new})
+        if "plan_fact" in parts:
+            report["план-факт"] = copy_table("plan_fact", "project_id=?", [pid_src],
+                                             {"project_id": pid_new, "parent_id": 0})
+        if "orders" in parts:
+            old_batches = [r["order_batch_id"] for r in self.conn.execute(
+                "SELECT DISTINCT order_batch_id FROM orders WHERE project_name=?", [src_name])]
+            total = 0
+            for ob in old_batches:
+                nb = self.get_next_order_batch_id() if hasattr(self, "get_next_order_batch_id") \
+                     else (self.conn.execute("SELECT IFNULL(MAX(order_batch_id),0)+1 n FROM orders")
+                           .fetchone()["n"])
+                rows = self.conn.execute("SELECT * FROM orders WHERE order_batch_id=?", [ob]).fetchall()
+                tcols = [r[1] for r in self.conn.execute("PRAGMA table_info(orders)")]
+                for r in rows:
+                    d = {k: r[k] for k in tcols if k != "id"}
+                    d["order_batch_id"] = nb
+                    d["project_name"] = new_name
+                    if reset_status:
+                        for k in ("received", "partial_received", "price_request"):
+                            if k in d:
+                                d[k] = 0
+                        for k in ("order_date", "payment_date", "receipt_date", "write_off_date",
+                                  "min_delivery_date", "max_delivery_date", "eta_date",
+                                  "confirm_date", "ship_date"):
+                            if k in d:
+                                d[k] = ""
+                        if "status" in d:
+                            d["status"] = ""
+                        if "item_status" in d:
+                            d["item_status"] = "Не заказан"
+                    kk = ", ".join(d.keys()); pp = ", ".join("?" for _ in d)
+                    self.conn.execute(f"INSERT INTO orders ({kk}) VALUES ({pp})", list(d.values()))
+                    total += 1
+            self.conn.commit()
+            report["позиции заказов"] = total
+        if as_template:
+            self.conn.execute("INSERT OR REPLACE INTO project_templates (name, source_project, created_at) "
+                              "VALUES (?,?,?)", (new_name, src_name,
+                                                 datetime.now().strftime("%d.%m.%Y %H:%M:%S")))
+            self.conn.commit()
+        return True, report
+
+    def clone_purchase_spec(self, spec_id, new_project_id=None, reset_payments=True):
+        """Копия счёта поставщика вместе с позициями."""
+        row = self.conn.execute("SELECT * FROM purchase_specifications WHERE id=?", (spec_id,)).fetchone()
+        if not row:
+            return None
+        cols = [r[1] for r in self.conn.execute("PRAGMA table_info(purchase_specifications)")]
+        d = {k: row[k] for k in cols if k != "id"}
+        if new_project_id:
+            d["project_id"] = int(new_project_id)
+        d["name"] = (d.get("name") or "Счёт") + " (копия)"
+        if reset_payments:
+            for k in ("fully_paid", "received"):
+                if k in d:
+                    d[k] = 0
+            for k in ("payment_date", "delivery_date"):
+                if k in d:
+                    d[k] = ""
+        kk = ", ".join(d.keys()); pp = ", ".join("?" for _ in d)
+        cur = self.conn.execute(f"INSERT INTO purchase_specifications ({kk}) VALUES ({pp})", list(d.values()))
+        nid = cur.lastrowid
+        icols = [r[1] for r in self.conn.execute("PRAGMA table_info(purchase_spec_items)")]
+        for r in self.conn.execute("SELECT * FROM purchase_spec_items WHERE spec_id=?", (spec_id,)):
+            dd = {k: r[k] for k in icols if k != "id"}
+            dd["spec_id"] = nid
+            kk2 = ", ".join(dd.keys()); pp2 = ", ".join("?" for _ in dd)
+            self.conn.execute(f"INSERT INTO purchase_spec_items ({kk2}) VALUES ({pp2})", list(dd.values()))
+        self.conn.commit()
+        return nid
+
+    def clone_order(self, batch_id, new_project=None):
+        """Копия заказа с позициями (даты и статусы сброшены)."""
+        rows = self.conn.execute("SELECT * FROM orders WHERE order_batch_id=?", (batch_id,)).fetchall()
+        if not rows:
+            return None
+        nb = self.conn.execute("SELECT IFNULL(MAX(order_batch_id),0)+1 n FROM orders").fetchone()["n"]
+        cols = [r[1] for r in self.conn.execute("PRAGMA table_info(orders)")]
+        for r in rows:
+            d = {k: r[k] for k in cols if k != "id"}
+            d["order_batch_id"] = nb
+            if new_project:
+                d["project_name"] = new_project
+            for k in ("received", "partial_received", "price_request"):
+                if k in d:
+                    d[k] = 0
+            for k in ("order_date", "payment_date", "receipt_date", "write_off_date",
+                      "min_delivery_date", "max_delivery_date", "eta_date", "confirm_date", "ship_date"):
+                if k in d:
+                    d[k] = ""
+            if "status" in d:
+                d["status"] = ""
+            if "item_status" in d:
+                d["item_status"] = "Не заказан"
+            kk = ", ".join(d.keys()); pp = ", ".join("?" for _ in d)
+            self.conn.execute(f"INSERT INTO orders ({kk}) VALUES ({pp})", list(d.values()))
+        self.conn.commit()
+        return nb
+
+    def get_templates(self):
+        self._ensure_extra_tables()
+        return self.conn.execute("SELECT * FROM project_templates ORDER BY name").fetchall()
+    def _ensure_bom_tables(self):
+        c = self.conn.cursor()
+        c.execute("""CREATE TABLE IF NOT EXISTS bom_kits (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL,
+            base_article TEXT UNIQUE NOT NULL,
+            note TEXT DEFAULT '')""")
+        c.execute("""CREATE TABLE IF NOT EXISTS bom_items (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            kit_id INTEGER NOT NULL,
+            article TEXT DEFAULT '',
+            name TEXT DEFAULT '',
+            qty_per REAL DEFAULT 1,
+            unit TEXT DEFAULT 'шт',
+            is_optional INTEGER DEFAULT 0)""")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_bom_items ON bom_items(kit_id)")
+        self.conn.commit()
+
+    @staticmethod
+    def _art_key(s):
+        """Ключ артикула: без регистра, пробелов и разделителей."""
+        return re.sub(r"[\s\-./_]", "", str(s or "")).upper()
+
+    # ---------- справочник комплектов ----------
+    def get_bom_kits(self):
+        self._ensure_bom_tables()
+        return self.conn.execute("SELECT * FROM bom_kits ORDER BY name").fetchall()
+
+    def add_bom_kit(self, name, base_article, note=""):
+        name = (name or "").strip(); base = (base_article or "").strip()
+        if not name or not base:
+            return False, "Нужны название комплекта и базовый артикул"
+        self._ensure_bom_tables()
+        try:
+            self.conn.execute("INSERT INTO bom_kits (name, base_article, note) VALUES (?,?,?)",
+                              (name, base, note))
+            self.conn.commit()
+            return True, ""
+        except sqlite3.IntegrityError:
+            return False, "Комплект для этого артикула уже есть"
+
+    def update_bom_kit(self, kid, name, base_article, note=""):
+        try:
+            self.conn.execute("UPDATE bom_kits SET name=?, base_article=?, note=? WHERE id=?",
+                              ((name or "").strip(), (base_article or "").strip(), note, kid))
+            self.conn.commit()
+            return True, ""
+        except sqlite3.IntegrityError:
+            return False, "Базовый артикул занят другим комплектом"
+
+    def delete_bom_kit(self, kid):
+        with self.conn:
+            self.conn.execute("DELETE FROM bom_items WHERE kit_id=?", (kid,))
+            self.conn.execute("DELETE FROM bom_kits WHERE id=?", (kid,))
+
+    def get_bom_items(self, kid):
+        self._ensure_bom_tables()
+        return self.conn.execute("SELECT * FROM bom_items WHERE kit_id=? ORDER BY id", (kid,)).fetchall()
+
+    def add_bom_item(self, kid, article, name, qty_per=1, unit="шт", is_optional=0):
+        self._ensure_bom_tables()
+        if not (article or "").strip() and not (name or "").strip():
+            return False
+        self.conn.execute("""INSERT INTO bom_items (kit_id, article, name, qty_per, unit, is_optional)
+                             VALUES (?,?,?,?,?,?)""",
+                          (kid, (article or "").strip(), (name or "").strip(),
+                           float(qty_per or 1), unit or "шт", 1 if is_optional else 0))
+        self.conn.commit()
+        return True
+
+    def update_bom_item(self, iid, article, name, qty_per, unit, is_optional=0):
+        self.conn.execute("""UPDATE bom_items SET article=?, name=?, qty_per=?, unit=?, is_optional=?
+                             WHERE id=?""",
+                          ((article or "").strip(), (name or "").strip(), float(qty_per or 1),
+                           unit or "шт", 1 if is_optional else 0, iid))
+        self.conn.commit()
+
+    def delete_bom_item(self, iid):
+        self.conn.execute("DELETE FROM bom_items WHERE id=?", (iid,))
+        self.conn.commit()
+
+    def find_kit_by_article(self, article):
+        self._ensure_bom_tables()
+        key = self._art_key(article)
+        if not key:
+            return None
+        for r in self.conn.execute("SELECT * FROM bom_kits").fetchall():
+            if self._art_key(r["base_article"]) == key:
+                return dict(r)
+        return None
+
+    # ---------- комплектность заказа ----------
+    def check_order_completeness(self, batch_id):
+        """Что не доложено: обязательные элементы комплектов и их количество."""
+        self._ensure_bom_tables()
+        items = [dict(r) for r in self.get_order_items(batch_id)]
+        have = {}
+        for it in items:
+            k = self._art_key(it.get("article"))
+            if k:
+                have[k] = have.get(k, 0.0) + self._n(it.get("quantity"))
+        missing = []
+        for it in items:
+            kit = self.find_kit_by_article(it.get("article"))
+            if not kit:
+                continue
+            base_qty = self._n(it.get("quantity"))
+            for part in self.get_bom_items(kit["id"]):
+                if part["is_optional"]:
+                    continue
+                need = self._n(part["qty_per"]) * base_qty
+                key = self._art_key(part["article"])
+                got = have.get(key, 0.0) if key else 0.0
+                if not key:
+                    nm = (part["name"] or "").strip().lower()
+                    got = sum(self._n(x.get("quantity")) for x in items
+                              if nm and nm in (x.get("name") or "").strip().lower())
+                if got + 1e-9 < need:
+                    missing.append({
+                        "kit": kit["name"], "base_article": it.get("article"),
+                        "base_qty": base_qty, "article": part["article"],
+                        "name": part["name"], "need": need, "have": got,
+                        "short": need - got, "unit": part["unit"] or "шт"})
+        return missing
+
+    def add_missing_kit_items(self, batch_id):
+        """Дописывает недостающие элементы комплекта в тот же заказ."""
+        missing = self.check_order_completeness(batch_id)
+        if not missing:
+            return 0
+        first = self.conn.execute(
+            "SELECT * FROM orders WHERE order_batch_id=? LIMIT 1", (batch_id,)).fetchone()
+        tpl = dict(first) if first else {}
+        added = 0
+        for m in missing:
+            data = {k: tpl.get(k, "") for k in
+                    ("manufacturer", "subproject", "kd", "currency", "delivery_term",
+                     "delivery_unit", "name_eng", "note")}
+            data.update({"article": m["article"], "name": m["name"],
+                         "quantity": int(round(m["short"])) or 1,
+                         "price": 0, "item_status": "Не заказан",
+                         "note": f"Комплект к {m['base_article']} ({m['kit']})"})
+            try:
+                self.add_order(batch_id, data)
+                added += 1
+            except Exception as e:
+                print(f"[bom] add item: {e}")
+        return added
+
+    def project_completeness(self, project_name=None):
+        """Сводка недостающего по всем заказам проекта."""
+        out = []
+        for b in self.get_order_batches():
+            if project_name and (b["project_name"] or "") != project_name:
+                continue
+            miss = self.check_order_completeness(b["order_batch_id"])
+            if miss:
+                out.append({"batch_id": b["order_batch_id"],
+                            "project": b["project_name"] or "",
+                            "supplier": b["supplier"] or "", "missing": miss})
+        return out
+
+    # ---------- дубли артикулов ----------
+    def find_article_duplicates(self, project_name, article, exclude_batch=None):
+        """Где ещё этот артикул заказан в рамках проекта."""
+        key = self._art_key(article)
+        if not key:
+            return []
+        out = []
+        for r in self.conn.execute(
+                """SELECT order_batch_id, article, name, quantity, IFNULL(qty_received,0) qr,
+                          order_date, supplier, invoice_number, received
+                   FROM orders WHERE project_name=?""", (project_name or "",)).fetchall():
+            if self._art_key(r["article"]) != key:
+                continue
+            if exclude_batch is not None and r["order_batch_id"] == exclude_batch:
+                continue
+            out.append(dict(r))
+        return out
+
+    def project_duplicates(self, project_name=None):
+        """Артикулы, встречающиеся в двух и более заказах проекта."""
+        groups = {}
+        for r in self.conn.execute(
+                """SELECT order_batch_id, project_name, article, name, quantity,
+                          IFNULL(qty_received,0) qr, order_date, supplier, received
+                   FROM orders WHERE article IS NOT NULL AND article!=''""").fetchall():
+            if project_name and (r["project_name"] or "") != project_name:
+                continue
+            key = (r["project_name"] or "", self._art_key(r["article"]))
+            groups.setdefault(key, []).append(dict(r))
+        out = []
+        for (proj, key), rows in groups.items():
+            batches = {x["order_batch_id"] for x in rows}
+            if len(batches) < 2:
+                continue
+            out.append({"project": proj, "article": rows[0]["article"],
+                        "name": rows[0]["name"], "rows": rows,
+                        "batches": sorted(batches),
+                        "total": sum(self._n(x["quantity"]) for x in rows)})
+        out.sort(key=lambda x: (-len(x["batches"]), x["article"]))
+        return out
+
+    # ---------- рейтинг поставщиков ----------
+    def supplier_rating(self, project_name=None):
+        """Факт vs обещанный срок, %% просрочек, динамика цен."""
+        today = datetime.now().date()
+        groups = {}
+        q = """SELECT order_batch_id, project_name, supplier, article, name, quantity, price,
+                      currency, order_date, payment_date, max_delivery_date, receipt_date,
+                      received, IFNULL(partial_received,0) part"""
+        opt = [c for c in ("eta_date", "confirm_date") if self._has_col("orders", c)]
+        if opt:
+            q += ", " + ", ".join(opt)
+        q += " FROM orders"
+        for r in self.conn.execute(q).fetchall():
+            if project_name and (r["project_name"] or "") != project_name:
+                continue
+            sup = (r["supplier"] or "").strip() or "— не указан —"
+            g = groups.setdefault(sup, {"batches": {}, "delays": [], "late": 0, "closed": 0,
+                                        "open_late": 0, "prices": {}, "rows": 0})
+            g["rows"] += 1
+            bid = r["order_batch_id"]
+            promised = None
+            for k in ("eta_date", "max_delivery_date"):
+                if k in r.keys() and r[k]:
+                    promised = self.pf_parse(r[k]) if hasattr(self, "pf_parse") else None
+                    if promised:
+                        break
+            fact = self.pf_parse(r["receipt_date"]) if r["receipt_date"] else None
+            b = g["batches"].setdefault(bid, {"promised": None, "fact": None,
+                                              "received": 0, "date": r["order_date"] or ""})
+            if promised and (b["promised"] is None or promised > b["promised"]):
+                b["promised"] = promised
+            if fact and (b["fact"] is None or fact > b["fact"]):
+                b["fact"] = fact
+            b["received"] = max(b["received"], int(r["received"] or 0))
+            art = self._art_key(r["article"])
+            price = self._n(r["price"])
+            if art and price > 0:
+                rub = price * self.get_rate(r["currency"])
+                g["prices"].setdefault(art, []).append((r["order_date"] or "", rub, price,
+                                                        r["currency"] or ""))
+        for sup, g in groups.items():
+            for bid, b in g["batches"].items():
+                if b["received"] and b["promised"] and b["fact"]:
+                    g["closed"] += 1
+                    d = (b["fact"].date() - b["promised"].date()).days
+                    g["delays"].append(d)
+                    if d > 0:
+                        g["late"] += 1
+                elif not b["received"] and b["promised"] and b["promised"].date() < today:
+                    g["open_late"] += 1
+        out = []
+        for sup, g in groups.items():
+            delays = sorted(g["delays"])
+            n = len(delays)
+            med = delays[n // 2] if n else None
+            avg = sum(delays) / n if n else None
+            worst = max(delays) if n else None
+            late_pct = (g["late"] / n * 100) if n else 0.0
+            growth = []
+            for art, series in g["prices"].items():
+                if len(series) < 2:
+                    continue
+                series.sort(key=lambda x: str(x[0]))
+                first, last = series[0][1], series[-1][1]
+                if first > 0:
+                    growth.append((last - first) / first * 100)
+            grow = sum(growth) / len(growth) if growth else None
+            out.append({"supplier": sup, "orders": len(g["batches"]), "positions": g["rows"],
+                        "closed": n, "late": g["late"], "late_pct": round(late_pct, 1),
+                        "median": med, "avg": round(avg, 1) if avg is not None else None,
+                        "worst": worst, "open_late": g["open_late"],
+                        "price_growth": round(grow, 1) if grow is not None else None,
+                        "price_items": len(growth)})
+        out.sort(key=lambda x: (-(x["open_late"] or 0), -(x["late_pct"] or 0),
+                                -(x["price_growth"] or -999)))
+        return out
+
+    def _has_col(self, table, col):
+        try:
+            return any(r[1] == col for r in self.conn.execute(f"PRAGMA table_info({table})"))
+        except sqlite3.Error:
+            return False
     def __init__(self, db_path):
         self.db_path = db_path
         db_dir = os.path.dirname(os.path.abspath(db_path))
@@ -74,7 +780,6 @@ class DatabaseManager:
         self.conn = sqlite3.connect(db_path, timeout=15)
         self.conn.row_factory = sqlite3.Row
         self.conn.execute("PRAGMA busy_timeout = 15000")
-        self._ensure_fully_paid_triggers()
         self.create_tables()
         self._ensure_order_columns()
         self._ensure_order_received_columns()
@@ -100,6 +805,9 @@ class DatabaseManager:
         self._ensure_warehouse_tables()
         self.ensure_column("projects", "orders_cost_coef", "REAL DEFAULT 1.8")        
         self._ensure_indexes()
+        self._ensure_fully_paid_triggers()   # после создания всех таблиц
+        self._ensure_bom_tables()
+        self._ensure_extra_tables()
 
         # ================= Переписка (IMAP) =================
     def _ensure_mail_tables(self):
@@ -150,6 +858,13 @@ class DatabaseManager:
     def _ensure_fully_paid_triggers(self):
         """fully_paid проставляется автоматически: все платежи оплачены
         и их сумма покрывает сумму счёта (total → кол-во×цена → сумма позиций)."""
+        if getattr(self, '_fp_triggers_done', False):
+            return
+        have = {r[0] for r in self.conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'")}
+        if not {'purchase_payments', 'purchase_specifications',
+                'purchase_spec_items'} <= have:
+            return          # таблицы ещё не созданы
         def expr(sid):
             return f"""COALESCE((
               SELECT CASE WHEN st.cnt > 0 AND st.unpaid = 0 AND st.total > 0
@@ -205,6 +920,7 @@ class DatabaseManager:
         END;
         """)
         self.conn.commit()
+        self._fp_triggers_done = True
         self.sync_all_specs_paid()
 
     def sync_all_specs_paid(self):
@@ -1829,6 +2545,7 @@ class DatabaseManager:
 
     # === Спецификации закупок ===
     def get_purchase_specifications(self, project_id):
+        self._ensure_fully_paid_triggers()
         c = self.conn.cursor()
         c.execute("SELECT * FROM purchase_specifications WHERE project_id=? ORDER BY id", (project_id,))
         return c.fetchall()

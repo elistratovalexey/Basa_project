@@ -441,8 +441,31 @@ def parse_international_quote_from_text(text):
 # =================================================================
 # ОСНОВНАЯ ТОЧКА ВХОДА
 # =================================================================
+
+def _ocr_fallback(path, progress=None):
+    """Если PDF — скан или это картинка, достаём текст через OCR."""
+    try:
+        import ocr_utils
+        return ocr_utils.ocr_file(path, progress=progress) or ""
+    except Exception as e:
+        print(f"[parser] OCR недоступен: {e}")
+        return ""
+
 def parse_file_to_rows_with_text(filepath):
     """Парсинг Excel, PDF и Word файлов"""
+    try:
+        import os as _os
+        _ext = _os.path.splitext(str(path))[1].lower()
+        _need = _ext in ('.png', '.jpg', '.jpeg', '.tif', '.tiff', '.bmp', '.webp')
+        if _ext == '.pdf':
+            import ocr_utils as _ou
+            _need = not _ou.pdf_has_text(str(path))
+        if _need:
+            _txt = _ocr_fallback(str(path))
+            if _txt.strip():
+                return parse_text_to_rows(_txt) if 'parse_text_to_rows' in globals() else ([], _txt)
+    except Exception as _e:
+        print(f'[parser] OCR-проверка: {_e}')
     rows = []
     full_text = ""
     ext = os.path.splitext(filepath)[1].lower()

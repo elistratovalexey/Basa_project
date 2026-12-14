@@ -10,6 +10,8 @@ from app_update import AppUpdater, current_version, artifact_kind
 
 class UpdateDialog(tk.Toplevel):
     def __init__(self, parent, app=None):
+        self._tk_alive = True
+        self._tk_jobs = []
         super().__init__(parent)
         self.app = app
         self.up = AppUpdater(log=self.say)
@@ -54,13 +56,53 @@ class UpdateDialog(tk.Toplevel):
 
         self.bind("<Escape>", lambda e: self._close())
         self.protocol("WM_DELETE_WINDOW", self._close)
-        self.after(200, self.check)
+        self._tk_safe_after(200, self.check)
         try:
             self.grab_set()
         except tk.TclError:
             pass
 
     # ---------- утилиты ----------
+    def _tk_safe_after(self, ms, fn=None, *a):
+        """after(), который не переживает закрытие окна."""
+        if not getattr(self, "_tk_alive", False):
+            return None
+        try:
+            if not self.winfo_exists():
+                return None
+            job = self.after(ms, self._tk_guard(fn), *a)
+            self._tk_jobs.append(job)
+            return job
+        except tk.TclError:
+            return None
+
+    def _tk_guard(self, fn):
+        def run():
+            if not getattr(self, "_tk_alive", False):
+                return
+            try:
+                if not self.winfo_exists():
+                    return
+            except tk.TclError:
+                return
+            try:
+                fn()
+            except tk.TclError:
+                pass
+        return run
+
+    def destroy(self):
+        self._tk_alive = False
+        for j in getattr(self, "_tk_jobs", []):
+            try:
+                self.after_cancel(j)
+            except Exception:
+                pass
+        self._tk_jobs = []
+        try:
+            super().destroy()
+        except tk.TclError:
+            pass
     def say(self, msg):
         def put():
             try:
@@ -72,7 +114,7 @@ class UpdateDialog(tk.Toplevel):
             except Exception:
                 pass
         try:
-            self.after(0, put)
+            self._tk_safe_after(0, put)
         except Exception:
             put()
         print("[update]", msg)
@@ -108,10 +150,10 @@ class UpdateDialog(tk.Toplevel):
                 ci = self.up.credentials_info()
                 self.say(f"Учётные данные: {ci['user']} · источник: {ci['source']}")
                 info = self.up.check()
-                self.after(0, lambda: self._show(info))
+                self._tk_safe_after(0, lambda: self._show(info))
             except Exception as e:
                 msg = f"{type(e).__name__}: {e}"
-                self.after(0, lambda m=msg: self._fail(m))
+                self._tk_safe_after(0, lambda m=msg: self._fail(m))
         threading.Thread(target=work, daemon=True).start()
 
     def _show(self, info):
@@ -157,10 +199,10 @@ class UpdateDialog(tk.Toplevel):
             try:
                 archive = self.up.download(info)
                 mode, msg = self.up.install(archive, info)
-                self.after(0, lambda: self._installed(mode, msg))
+                self._tk_safe_after(0, lambda: self._installed(mode, msg))
             except Exception as e:
                 m = f"{type(e).__name__}: {e}"
-                self.after(0, lambda x=m: self._fail(x))
+                self._tk_safe_after(0, lambda x=m: self._fail(x))
         threading.Thread(target=work, daemon=True).start()
 
     def _installed(self, mode, msg):
@@ -222,10 +264,10 @@ class UpdateDialog(tk.Toplevel):
             def work():
                 try:
                     mode, msg = self.up.install(it["path"], info)
-                    self.after(0, lambda: self._installed(mode, msg))
+                    self._tk_safe_after(0, lambda: self._installed(mode, msg))
                 except Exception as e:
                     m = f"{type(e).__name__}: {e}"
-                    self.after(0, lambda x=m: self._fail(x))
+                    self._tk_safe_after(0, lambda x=m: self._fail(x))
             threading.Thread(target=work, daemon=True).start()
 
         bf = ttk.Frame(win)

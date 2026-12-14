@@ -67,6 +67,148 @@ except ImportError:
 
 
 class PurchaseSpecTab:
+    # ================= ВЛОЖЕНИЯ СЧЁТА / ПОЗИЦИИ =================
+    def _files_context(self):
+        """Определяет, что выделено: счёт поставщика или его позиция."""
+        from tkinter import ttk as _ttk
+        cands = []
+        for _name, w in vars(self).items():
+            if not isinstance(w, _ttk.Treeview):
+                continue
+            try:
+                sel = w.selection()
+                if not sel:
+                    continue
+                cols = [str(c).lower() for c in w["columns"]]
+                vals = w.item(sel[-1])["values"]
+                if not vals:
+                    continue
+                try:
+                    rid = int(str(vals[0]).strip())
+                except (TypeError, ValueError):
+                    continue
+                label = " · ".join(str(v) for v in vals[1:4] if str(v).strip())
+                if any(c in ("quantity", "qty", "price") for c in cols):
+                    cands.append((1, "purchase_spec_item", rid, f"Позиция №{rid} · {label}"))
+                elif any("supplier" in c for c in cols):
+                    cands.append((2, "purchase_spec", rid, f"Счёт №{rid} · {label}"))
+            except Exception:
+                continue
+        if not cands:
+            return None, None, None
+        cands.sort(key=lambda x: x[0])          # позиция важнее счёта
+        _, entity, rid, title = cands[0]
+        return entity, rid, title
+
+    def open_files(self):
+        """Файлы выбранного счёта или позиции: счёт, фото приёмки, паспорт."""
+        entity, rid, title = self._files_context()
+        if not entity:
+            messagebox.showwarning("Внимание",
+                                   "Выберите счёт поставщика или его позицию в таблице!")
+            return
+        try:
+            from dialogs.item_files_dialog import ItemFilesDialog
+        except ImportError as e:
+            messagebox.showerror("Вложения", f"Модуль недоступен:\n{e}")
+            return
+        proj = getattr(self.app, "current_project", "") or ""
+        dlg = ItemFilesDialog(self.root, self.db_manager, entity, rid,
+                              title=title, project_name=proj)
+        self.root.wait_window(dlg)
+        try:
+            self.app.log_action(f"ЗАКУПКИ РОССИЯ: вложения {entity} #{rid}")
+        except Exception:
+            pass
+        for meth in ("load_specs", "load_specifications", "load_records", "load_items", "refresh"):
+            fn = getattr(self, meth, None)
+            if callable(fn):
+                try:
+                    fn()
+                except Exception:
+                    pass
+                break
+
+    def open_spec_files_all(self):
+        """Все файлы счёта: сам счёт + каждую его позицию — одним списком."""
+        pid = None
+        try:
+            pid = self.db_manager.get_project_id(getattr(self.app, "current_project", "") or "")
+        except Exception:
+            pass
+        if not pid:
+            messagebox.showwarning("Внимание", "Выберите проект!")
+            return
+        win = tk.Toplevel(self.root)
+        win.title("Файлы счетов поставщиков")
+        win.geometry("980x600")
+        win.transient(self.root)
+        ttk.Label(win, padding=(10, 8), foreground="#0a58ca",
+                  text="Счета и позиции с вложениями. Двойной клик — открыть папку/ссылку."
+                  ).pack(fill="x")
+        f = ttk.Frame(win, padding=(10, 0))
+        f.pack(fill="both", expand=True)
+        tv = ttk.Treeview(f, columns=("obj", "kind", "title", "size", "where"),
+                          show="headings", height=20)
+        for c, t, w in (("obj", "Объект", 300), ("kind", "Тип", 120),
+                        ("title", "Файл / ссылка", 300), ("size", "Размер", 80),
+                        ("where", "Где", 80)):
+            tv.heading(c, text=t)
+            tv.column(c, width=w, anchor="w" if c in ("obj", "title", "kind") else "center")
+        vs = ttk.Scrollbar(f, orient=tk.VERTICAL, command=tv.yview)
+        tv.configure(yscroll=vs.set)
+        tv.pack(side=tk.LEFT, fill="both", expand=True)
+        vs.pack(side=tk.RIGHT, fill="y")
+        index = {}
+        total = 0
+        try:
+            specs = self.db_manager.get_purchase_specifications(pid)
+        except Exception as e:
+            messagebox.showerror("Ошибка", str(e), parent=win)
+            return
+        for sp in specs:
+            sid = sp["id"]
+            label = f'Счёт №{sid} · {sp["supplier"] or ""}'
+            targets = [("purchase_spec", sid, label)]
+            try:
+                for it in self.db_manager.get_purchase_spec_items(sid):
+                    targets.append(("purchase_spec_item", it["id"],
+                                    f'{label} → поз. №{it["id"]} {it["name"] or ""}'))
+            except Exception:
+                pass
+            for entity, rid, obj in targets:
+                for r in self.db_manager.get_item_files(entity, rid):
+                    iid = tv.insert("", tk.END, values=(
+                        obj, r["kind"], r["title"],
+                        f'{(r["size"] or 0) / 1024:.0f} КБ' if r["size"] else "—",
+                        "файл" if r["path"] else "ссылка"))
+                    index[iid] = (r["path"] or r["url"], entity, rid, obj)
+                    total += 1
+        if not total:
+            tv.insert("", tk.END, values=("— вложений нет —", "", "", "", ""))
+
+        def open_row(event=None):
+            sel = tv.selection()
+            if not sel or sel[0] not in index:
+                return
+            target, entity, rid, obj = index[sel[0]]
+            if target.startswith(("http://", "https://")):
+                import webbrowser
+                webbrowser.open(target)
+                return
+            try:
+                from utils import open_path
+                open_path(target)
+            except Exception:
+                ItemFilesDialog(win, self.db_manager, entity, rid, title=obj,
+                                project_name=getattr(self.app, "current_project", "") or "")
+        tv.bind("<Double-1>", open_row)
+        bf = ttk.Frame(win, padding=(10, 6, 10, 10))
+        bf.pack(fill="x")
+        ttk.Button(bf, text="Открыть", command=open_row).pack(side=tk.LEFT, padx=4)
+        ttk.Label(bf, text=f"вложений: {total}", foreground="gray").pack(side=tk.LEFT, padx=12)
+        ttk.Button(bf, text="Закрыть", command=win.destroy).pack(side=tk.RIGHT, padx=4)
+        win.grab_set()
     def __init__(self, app, parent):
         self.app = app
         self.parent = parent
@@ -95,6 +237,8 @@ class PurchaseSpecTab:
         ttk.Button(btn_frame, text="Добавить позицию", command=self.add_purchase_spec).pack(side=tk.LEFT, padx=5)
         ttk.Button(btn_frame, text="Редактировать", command=self.edit_purchase_spec).pack(side=tk.LEFT, padx=5)
         ttk.Button(btn_frame, text="Удалить", command=self.delete_purchase_spec).pack(side=tk.LEFT, padx=5)
+        ttk.Button(btn_frame, text="📎 Файлы", command=self.open_files).pack(side=tk.LEFT, padx=5)
+        ttk.Button(btn_frame, text="📎 Все файлы счетов", command=self.open_spec_files_all).pack(side=tk.LEFT, padx=5)
         ttk.Button(btn_frame, text="Импорт из файла", command=self.import_spec_from_file).pack(side=tk.LEFT, padx=5)
         ttk.Button(btn_frame, text="База доставок", command=self.open_delivery_addresses).pack(side=tk.LEFT, padx=5)
         ttk.Button(btn_frame, text="Справочник номенклатуры", command=self.open_nomenclature).pack(side=tk.RIGHT, padx=5)

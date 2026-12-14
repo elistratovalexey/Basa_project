@@ -5,6 +5,12 @@ sys.path.insert(0, os.path.abspath(SPECPATH))
 from version import write_version_json
 
 _info = write_version_json(os.path.join(SPECPATH, "version.json"), channel="build")
+import sys as _sys
+try:
+    _sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    _sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+except Exception:
+    pass
 print(f"[spec] Версия сборки: {_info['full']}")
 from PyInstaller.utils.hooks import collect_all, collect_submodules
 

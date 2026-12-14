@@ -100,6 +100,33 @@ tk.Toplevel.grab_set = _safe_toplevel_grab_set
 
 
 class ProjectManagerApp:
+    def clone_project_dialog(self):
+        """Клонирование проекта / типового решения."""
+        try:
+            from dialogs.clone_dialog import CloneProjectDialog
+        except ImportError as e:
+            messagebox.showerror("Клонирование", f"Модуль недоступен:\n{e}")
+            return
+        def done(new_name):
+            try:
+                self.load_projects()
+            except Exception:
+                pass
+            try:
+                self.combo_project.set(new_name)
+                self.on_project_select()
+            except Exception:
+                pass
+        CloneProjectDialog(self.root, self.db_manager, self,
+                           getattr(self, "current_project", None), done)
+
+    def open_holidays_calendar(self):
+        try:
+            from dialogs.holidays_dialog import HolidaysDialog
+        except ImportError as e:
+            messagebox.showerror("Календарь", f"Модуль недоступен:\n{e}")
+            return
+        HolidaysDialog(self.root, self.db_manager)
     def __init__(self, root):
         self.root = root
         self.root.title(f"Управление проектами v{FULL_VERSION}")
@@ -431,6 +458,7 @@ class ProjectManagerApp:
         ttk.Button(nav, text="След ▶", command=self.next_project).pack(side=tk.LEFT, padx=2)
         ttk.Button(nav, text="Добавить", command=self.add_project).pack(side=tk.LEFT, padx=10)
         ttk.Button(nav, text="Переименовать", command=self.rename_project).pack(side=tk.LEFT, padx=2)
+        ttk.Button(nav, text="Клонировать", command=self.clone_project_dialog).pack(side=tk.LEFT, padx=2)
         ttk.Button(nav, text="Сменить папку", command=self.change_project_dir).pack(side=tk.LEFT, padx=2)
         ttk.Button(nav, text="Удалить", command=self.delete_project).pack(side=tk.LEFT, padx=2)
         ttk.Button(nav, text="Резервная копия БД",
