@@ -27,7 +27,6 @@ class PfLinksDialog(tk.Toplevel):
             c.execute("ALTER TABLE plan_fact_links ADD COLUMN link_type TEXT DEFAULT 'FS'")
         c.commit()
         self._load()
-
         t = ttk.LabelFrame(self, text="Новая зависимость", padding=10)
         t.pack(fill="x", padx=10, pady=8)
         ttk.Label(t, text="Работа (которая зависит):").grid(row=0, column=0, sticky="w")
@@ -50,7 +49,6 @@ class PfLinksDialog(tk.Toplevel):
         ttk.Button(b, text="Добавить", command=self.add).pack(side=tk.LEFT, padx=3)
         ttk.Button(b, text="Удалить выбранную", command=self.remove).pack(side=tk.LEFT, padx=3)
         ttk.Button(b, text="Пересчитать график", command=self.recalc).pack(side=tk.LEFT, padx=3)
-
         m = ttk.LabelFrame(self, text="Установленные зависимости", padding=6)
         m.pack(fill="both", expand=True, padx=10, pady=4)
         self.tree = ttk.Treeview(m, columns=("w", "t", "p", "l", "e"), show="headings", height=12)

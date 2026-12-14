@@ -480,6 +480,7 @@ def compute_merge(local_conn, remote_conn, base_conn):
     """Трёхстороннее сравнение → (ops, conflicts)."""
     ops, conflicts = [], []
     lt, rt = set(_tables(local_conn)), set(_tables(remote_conn))
+    base_tables = set(_tables(base_conn)) if base_conn is not None else set()
     for tbl in sorted(lt & rt):
         lc, rc = _cols(local_conn, tbl), _cols(remote_conn, tbl)
         cols = [c for c in lc if c in rc]
@@ -488,7 +489,7 @@ def compute_merge(local_conn, remote_conn, base_conn):
             continue
         L = _read_table(local_conn, tbl, cols, keys)
         R = _read_table(remote_conn, tbl, cols, keys)
-        B = _read_table(base_conn, tbl, cols, keys) if base_conn is not None else {}
+        B = _read_table(base_conn, tbl, cols, keys) if (base_conn is not None and tbl in base_tables) else {}
 
         for k in sorted(set(L) | set(R), key=lambda x: tuple(map(str, x))):
             l, r, b = L.get(k), R.get(k), B.get(k)
