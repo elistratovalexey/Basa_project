@@ -9,6 +9,100 @@ from app_update import AppUpdater, current_version, artifact_kind
 
 
 class UpdateDialog(tk.Toplevel):
+    def _gh_update(self):
+        """Проверка обновлений через GitHub Releases (основной канал)."""
+        import json as _json, os as _os, re as _re, tempfile as _tf, threading as _th
+        import urllib.request as _u, webbrowser as _wb
+        from tkinter import messagebox as _mb
+        REPO = "elistratovalexey/Basa_project"
+        API = "https://api.github.com/repos/" + REPO + "/releases/latest"
+        PAGE = "https://github.com/" + REPO + "/releases"
+        try:
+            from version import VERSION as _cur
+        except Exception:
+            _cur = "0.0.0"
+
+        def _ui(fn):
+            try:
+                if self.winfo_exists():
+                    fn()
+            except Exception:
+                pass
+
+        def _nums(v):
+            p = _re.findall(r"\d+", str(v or ""))
+            return tuple(int(x) for x in (p + ["0", "0", "0"])[:3])
+
+        def _finish(dest):
+            _mb.showinfo("GitHub", "Загружено:" + chr(10) + dest + chr(10) + chr(10) +
+                         "Запускаю установку. Закройте программу.", parent=self)
+            try:
+                _os.startfile(dest)
+            except Exception:
+                _wb.open(dest)
+
+        def _dl(url, dest):
+            try:
+                r = _u.Request(url, headers={"User-Agent": "BasaUpdater"})
+                with _u.urlopen(r, timeout=300) as resp, open(dest, "wb") as f:
+                    while True:
+                        chunk = resp.read(262144)
+                        if not chunk:
+                            break
+                        f.write(chunk)
+                _ui(lambda: _finish(dest))
+            except Exception as e:
+                msg = str(e)
+                _ui(lambda: _mb.showerror("GitHub", "Ошибка загрузки:" + chr(10) + msg, parent=self))
+
+        def _ask(tag, name, url, dest):
+            if _mb.askyesno("Обновление " + tag,
+                            "Установлена: " + _cur + chr(10) + "Доступна: " + tag + chr(10) +
+                            "Файл: " + name + chr(10) + chr(10) + "Скачать и установить?",
+                            parent=self):
+                _th.Thread(target=lambda: _dl(url, dest), daemon=True).start()
+
+        def _work():
+            try:
+                req = _u.Request(API, headers={"User-Agent": "BasaUpdater",
+                                               "Accept": "application/vnd.github+json"})
+                rel = _json.loads(_u.urlopen(req, timeout=25).read().decode("utf-8"))
+                tag = (rel.get("tag_name") or "").lstrip("vV")
+                assets = rel.get("assets") or []
+                pick = None
+                for a in assets:
+                    if (a.get("name") or "").lower().endswith(".exe"):
+                        pick = a
+                        break
+                if pick is None:
+                    for a in assets:
+                        if (a.get("name") or "").lower().endswith(".zip"):
+                            pick = a
+                            break
+                if _nums(tag) <= _nums(_cur):
+                    _ui(lambda: _mb.showinfo("GitHub",
+                        "Установлена актуальная версия " + _cur + chr(10) +
+                        "На GitHub: " + tag, parent=self))
+                    return
+                if pick is None:
+                    _ui(lambda: _mb.showwarning("GitHub",
+                        "Версия " + tag + " есть, но сборки для Windows нет.", parent=self))
+                    _wb.open(rel.get("html_url") or PAGE)
+                    return
+                name = pick.get("name") or "update.exe"
+                url = pick.get("browser_download_url")
+                dest = _os.path.join(_tf.gettempdir(), name)
+                _ui(lambda: _ask(tag, name, url, dest))
+            except Exception as e:
+                msg = str(e)
+                def _fb():
+                    try:
+                        self.check()
+                    except Exception:
+                        pass
+                _ui(_fb)
+
+        _th.Thread(target=_work, daemon=True).start()
     def __init__(self, parent, app=None):
         self._tk_alive = True
         self._tk_jobs = []
@@ -30,7 +124,7 @@ class UpdateDialog(tk.Toplevel):
                                  text=f"Установлена версия: {current_version()}   "
                                       f"тип: {'Windows exe' if artifact_kind() == 'win' else 'исходники'}")
         self.lbl_ver.pack(side=tk.LEFT)
-        ttk.Button(top, text="Проверить обновление", command=self.check).pack(side=tk.RIGHT)
+        ttk.Button(top, text="Проверить обновление", command=self._gh_update).pack(side=tk.RIGHT)
 
         self.lbl_new = ttk.Label(self, padding=(10, 0), foreground="#0066cc", text="")
         self.lbl_new.pack(fill="x")
