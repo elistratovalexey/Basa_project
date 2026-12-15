@@ -100,6 +100,15 @@ tk.Toplevel.grab_set = _safe_toplevel_grab_set
 
 
 class ProjectManagerApp:
+    def open_tooling_calc(self):
+        """Расчёт оснастки: себестоимость, коэффициенты, цена с НДС."""
+        try:
+            from dialogs.tooling_dialog import ToolingCalcDialog
+        except ImportError as e:
+            messagebox.showerror("Расчёт оснастки", "Модуль недоступен: " + str(e))
+            return
+        ToolingCalcDialog(self.root, self.db_manager,
+                          getattr(self, "current_project", "") or "", self)
     def clone_project_dialog(self):
         """Клонирование проекта / типового решения."""
         try:
@@ -467,6 +476,8 @@ class ProjectManagerApp:
         # === Кнопка ЗАКАЗЫ перенесена сюда из вкладки «Закупки» ===
         ttk.Button(nav, text="ЗАКАЗЫ", style='Orders.TButton',
                    command=self.show_orders).pack(side=tk.LEFT, padx=10)
+        ttk.Button(nav, text="Расчёт оснастки", style='Orders.TButton',
+                   command=self.open_tooling_calc).pack(side=tk.LEFT, padx=10)
 
         ttk.Label(frame_project, text="Проект:").grid(row=1, column=0, sticky="w", pady=5)
         self.combo_projects = ttk.Combobox(frame_project, state="readonly", width=40)
