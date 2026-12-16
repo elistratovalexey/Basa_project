@@ -100,6 +100,15 @@ tk.Toplevel.grab_set = _safe_toplevel_grab_set
 
 
 class ProjectManagerApp:
+    def open_transport(self):
+        """ЗАКАЗ ТРАНСПОРТА: заявки, места, справочники."""
+        try:
+            from dialogs.transport_dialog import TransportDialog
+        except ImportError as e:
+            messagebox.showerror("Транспорт", "Модуль недоступен: " + str(e))
+            return
+        TransportDialog(self.root, self.db_manager,
+                        getattr(self, "current_project", "") or "", self)
     def open_tooling_calc(self):
         """Расчёт оснастки: себестоимость, коэффициенты, цена с НДС."""
         try:
@@ -476,6 +485,8 @@ class ProjectManagerApp:
         # === Кнопка ЗАКАЗЫ перенесена сюда из вкладки «Закупки» ===
         ttk.Button(nav, text="ЗАКАЗЫ", style='Orders.TButton',
                    command=self.show_orders).pack(side=tk.LEFT, padx=10)
+        ttk.Button(nav, text="ЗАКАЗ ТРАНСПОРТА", style='Orders.TButton',
+                   command=self.open_transport).pack(side=tk.LEFT, padx=10)
         ttk.Button(nav, text="Расчёт оснастки", style='Orders.TButton',
                    command=self.open_tooling_calc).pack(side=tk.LEFT, padx=10)
 
