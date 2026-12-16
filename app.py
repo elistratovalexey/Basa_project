@@ -100,6 +100,73 @@ tk.Toplevel.grab_set = _safe_toplevel_grab_set
 
 
 class ProjectManagerApp:
+    def open_amis(self):
+        """ОТВЕЗ в АМИС: рейсы и номенклатура."""
+        try:
+            from dialogs.amis_dialog import AmisDialog
+        except ImportError as e:
+            messagebox.showerror("ОТВЕЗ в АМИС", "Модуль недоступен: " + str(e))
+            return
+        AmisDialog(self.root, self.db_manager,
+                   getattr(self, "current_project", "") or "", self)
+
+    def _ensure_module_buttons(self):
+        """Панель модулей: тот же менеджер геометрии, что у кнопки-якоря; самовосстановление."""
+        try:
+            import tkinter as _tk
+            from tkinter import ttk as _ttk
+            bar = getattr(self, "_module_bar", None)
+            if bar is not None:
+                try:
+                    if bar.winfo_exists():
+                        return
+                except Exception:
+                    pass
+            def _walk(w):
+                for ch in w.winfo_children():
+                    yield ch
+                    for x in _walk(ch):
+                        yield x
+            anchor = None
+            for w in _walk(self.root):
+                if isinstance(w, _ttk.Button):
+                    try:
+                        if "ЗАКАЗЫ" in str(w.cget("text")):
+                            anchor = w
+                            break
+                    except Exception:
+                        pass
+            if anchor is None:
+                return
+            row = anchor.master
+            bar = _ttk.Frame(row)
+            if anchor.winfo_manager() == "grid":
+                info = anchor.grid_info()
+                cols = []
+                for ch in row.winfo_children():
+                    if ch.winfo_manager() == "grid":
+                        try:
+                            cols.append(int(ch.grid_info().get("column", 0)))
+                        except Exception:
+                            pass
+                bar.grid(row=info.get("row", 0), column=(max(cols) + 1 if cols else 0),
+                         sticky="w", padx=4)
+            else:
+                bar.pack(side=_tk.LEFT, padx=4, after=anchor)
+            for text, name in (("ОТВЕЗ в АМИС", "open_amis"),
+                               ("ЗАКАЗ ТРАНСПОРТА", "open_transport"),
+                               ("Расчёт оснастки", "open_tooling_calc")):
+                fn = getattr(self, name, None)
+                if callable(fn):
+                    _ttk.Button(bar, text=text, command=fn).pack(side=_tk.LEFT, padx=2)
+            self._module_bar = bar
+        except Exception as e:
+            print("[module_bar]", e)
+        finally:
+            try:
+                self.root.after(4000, self._ensure_module_buttons)
+            except Exception:
+                pass
     def open_transport(self):
         """ЗАКАЗ ТРАНСПОРТА: заявки, места, справочники."""
         try:
@@ -485,10 +552,6 @@ class ProjectManagerApp:
         # === Кнопка ЗАКАЗЫ перенесена сюда из вкладки «Закупки» ===
         ttk.Button(nav, text="ЗАКАЗЫ", style='Orders.TButton',
                    command=self.show_orders).pack(side=tk.LEFT, padx=10)
-        ttk.Button(nav, text="ЗАКАЗ ТРАНСПОРТА", style='Orders.TButton',
-                   command=self.open_transport).pack(side=tk.LEFT, padx=10)
-        ttk.Button(nav, text="Расчёт оснастки", style='Orders.TButton',
-                   command=self.open_tooling_calc).pack(side=tk.LEFT, padx=10)
 
         ttk.Label(frame_project, text="Проект:").grid(row=1, column=0, sticky="w", pady=5)
         self.combo_projects = ttk.Combobox(frame_project, state="readonly", width=40)
