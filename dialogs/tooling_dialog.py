@@ -1,8 +1,15 @@
 # -*- coding: utf-8 -*-
-"""Расчёт оснастки: себестоимость по ставкам, коэффициенты, цена с НДС."""
+"""Расчёт оснастки: себестоимость по ставкам, коэффициенты, цена с НДС, заказчики."""
 import tkinter as tk
 from tkinter import ttk, messagebox, filedialog
 from datetime import datetime
+
+try:
+    from dialogs.customers_dialog import (ensure_customers, customers,
+                                          CustomersDialog, ask_new_customer)
+except ImportError:
+    from customers_dialog import (ensure_customers, customers,
+                                  CustomersDialog, ask_new_customer)
 
 DEF = {"rate_day": 7500.0, "rate_clamp": 10000.0, "rate_pneum": 105000.0,
        "rate_motor": 250000.0, "rate_kg": 300.0, "rate_hour_mach": 5000.0,
@@ -27,7 +34,8 @@ NUM_FIELDS = [("c_days", "Конструктор, дней"), ("cl_qty", "При
               ("as_h", "Сборка, часов"), ("sc_days", "3D сканирование, дней"),
               ("paint", "Покраска, ₽")]
 
-COLS = [("num", "№", 45), ("name", "Наименование", 190), ("make", "Изготовл.", 80),
+COLS = [("customer", "Заказчик", 175), ("num", "№", 45),
+        ("name", "Наименование", 190), ("make", "Изготовл.", 80),
         ("c_days", "Констр.\nДней", 70), ("c_cost", "Констр.\nСтоимость", 105),
         ("cl_qty", "Прижимы\nкол-во", 70), ("cl_cost", "Прижимы\nСтоимость", 105),
         ("pn_qty", "Пневм.\nкол-во", 70), ("pn_cost", "Пневм.\nСтоимость", 105),
@@ -39,14 +47,15 @@ COLS = [("num", "№", 45), ("name", "Наименование", 190), ("make", 
         ("paint", "Покраска", 100), ("total", "Итого с/с", 115),
         ("total_coef", "Итого с/с\nс коэфф", 115), ("sale", "Продажа\nбез НДС", 120)]
 
-EDITABLE = {"name", "make", "paint", "num"} | {k for k, _ in NUM_FIELDS}
+EDITABLE = {"customer", "name", "make", "paint", "num"} | {k for k, _ in NUM_FIELDS}
 
-FCOLS = [("num", "№", 45), ("name", "Наименование", 200),
-         ("sale", "Цена без НДС", 130), ("sale_vat", "Цена с НДС", 130),
-         ("term_qty", "Срок\nкол-во", 70), ("term_unit", "Срок\nединицы", 90),
-         ("note", "Примечание", 280)]
-FEDIT = {"term_qty", "term_unit", "note", "name"}
+FCOLS = [("customer", "Заказчик", 165), ("num", "№", 45),
+         ("name", "Наименование", 200), ("sale", "Цена без НДС", 130),
+         ("sale_vat", "Цена с НДС", 130), ("term_qty", "Срок\nкол-во", 70),
+         ("term_unit", "Срок\nединицы", 90), ("note", "Примечание", 280)]
+FEDIT = {"customer", "term_qty", "term_unit", "note", "name"}
 UNITS = ["недели", "дни", "рабочие дни", "месяцы"]
+MONEY_KEYS = {"paint", "total", "total_coef", "sale"}
 
 
 def num(v, d=0.0):
@@ -70,17 +79,25 @@ class ToolingCalcDialog(tk.Toplevel):
         super().__init__(parent)
         self.db, self.project, self.app = db, project or "", app
         self.title("Расчёт оснастки")
-        self.geometry("1500x760")
+        self.geometry("1560x800")
         self.transient(parent)
         self._ensure()
         self.s = self.load_settings()
         self._editor = None
+        self.custs = []
+        self.cmap = {}
+
+        st = ttk.Style(self)
+        st.configure("Tool.Treeview", rowheight=27)
+        st.configure("Tool.Treeview.Heading", padding=(4, 11, 4, 11),
+                     font=("Arial", 9, "bold"))
 
         bar = ttk.Frame(self, padding=(10, 8))
         bar.pack(fill="x")
-        for t, c in (("Настройки", self.settings), ("Добавить", self.add),
-                     ("Редактировать", self.edit), ("Дублировать", self.dup),
-                     ("Удалить", self.delete), ("Экспорт в Excel", self.export)):
+        for t, c in (("Настройки", self.settings), ("База Заказчиков", self.customers_db),
+                     ("Добавить", self.add), ("Редактировать", self.edit),
+                     ("Дублировать", self.dup), ("Удалить", self.delete),
+                     ("Экспорт в Excel", self.export)):
             ttk.Button(bar, text=t, command=c).pack(side=tk.LEFT, padx=3)
         self.v_proj = tk.BooleanVar(value=False)
         ttk.Checkbutton(bar, text="Только текущий проект", variable=self.v_proj,
@@ -88,12 +105,14 @@ class ToolingCalcDialog(tk.Toplevel):
         self.lbl = ttk.Label(bar, text="", foreground="#0a58ca")
         self.lbl.pack(side=tk.RIGHT)
 
-        top = ttk.LabelFrame(self, text="Расчёт себестоимости (двойной клик по ячейке — правка)", padding=6)
+        top = ttk.LabelFrame(self, text="Расчёт себестоимости (двойной клик по ячейке — правка; в «Заказчике» есть кнопка +)",
+                             padding=6)
         top.pack(fill="both", expand=True, padx=10, pady=4)
-        self.tree = ttk.Treeview(top, columns=[c[0] for c in COLS], show="headings", height=12)
+        self.tree = ttk.Treeview(top, columns=[c[0] for c in COLS], show="headings",
+                                 height=12, style="Tool.Treeview")
         for k, t, w in COLS:
             self.tree.heading(k, text=t)
-            self.tree.column(k, width=w, anchor="w" if k in ("name", "make") else "e")
+            self.tree.column(k, width=w, anchor="w" if k in ("customer", "name", "make") else "e")
         vs = ttk.Scrollbar(top, orient=tk.VERTICAL, command=self.tree.yview)
         hs = ttk.Scrollbar(top, orient=tk.HORIZONTAL, command=self.tree.xview)
         self.tree.configure(yscroll=vs.set, xscroll=hs.set)
@@ -108,10 +127,11 @@ class ToolingCalcDialog(tk.Toplevel):
 
         bot = ttk.LabelFrame(self, text="Итоговая цена", padding=6)
         bot.pack(fill="both", expand=True, padx=10, pady=4)
-        self.ftree = ttk.Treeview(bot, columns=[c[0] for c in FCOLS], show="headings", height=7)
+        self.ftree = ttk.Treeview(bot, columns=[c[0] for c in FCOLS], show="headings",
+                                  height=7, style="Tool.Treeview")
         for k, t, w in FCOLS:
             self.ftree.heading(k, text=t)
-            self.ftree.column(k, width=w, anchor="w" if k in ("name", "note", "term_unit") else "e")
+            self.ftree.column(k, width=w, anchor="w" if k in ("customer", "name", "note", "term_unit") else "e")
         vs2 = ttk.Scrollbar(bot, orient=tk.VERTICAL, command=self.ftree.yview)
         self.ftree.configure(yscroll=vs2.set)
         self.ftree.pack(side=tk.LEFT, fill="both", expand=True)
@@ -149,12 +169,17 @@ class ToolingCalcDialog(tk.Toplevel):
             as_h REAL DEFAULT 0, sc_days REAL DEFAULT 0, paint REAL DEFAULT 0,
             term_qty REAL DEFAULT 4, term_unit TEXT DEFAULT 'недели',
             note TEXT DEFAULT 'Доставка не включена в цену',
-            project_name TEXT DEFAULT '', updated_at TEXT DEFAULT '')""")
-        have = {r[1] for r in c.execute("PRAGMA table_info(tooling_settings)")}
+            project_name TEXT DEFAULT '', updated_at TEXT DEFAULT '',
+            customer_id INTEGER DEFAULT 0)""")
+        have = {r[1] for r in c.execute("PRAGMA table_info(tooling_items)")}
+        if "customer_id" not in have:
+            c.execute("ALTER TABLE tooling_items ADD COLUMN customer_id INTEGER DEFAULT 0")
+        hs = {r[1] for r in c.execute("PRAGMA table_info(tooling_settings)")}
         for k in DEF:
-            if k not in have:
+            if k not in hs:
                 c.execute("ALTER TABLE tooling_settings ADD COLUMN %s REAL DEFAULT %s" % (k, DEF[k]))
         c.commit()
+        ensure_customers(c)
 
     def load_settings(self):
         r = self.db.conn.execute("SELECT * FROM tooling_settings WHERE id=1").fetchone()
@@ -167,9 +192,8 @@ class ToolingCalcDialog(tk.Toplevel):
 
     def save_settings(self, vals):
         keys = list(DEF)
-        sets = ",".join(k + "=?" for k in keys)
-        self.db.conn.execute("UPDATE tooling_settings SET %s WHERE id=1" % sets,
-                             [vals[k] for k in keys])
+        self.db.conn.execute("UPDATE tooling_settings SET %s WHERE id=1" %
+                             ",".join(k + "=?" for k in keys), [vals[k] for k in keys])
         self.db.conn.commit()
         self.s = self.load_settings()
 
@@ -179,8 +203,7 @@ class ToolingCalcDialog(tk.Toplevel):
         if self.v_proj.get() and self.project:
             sql += " WHERE project_name=?"
             a.append(self.project)
-        sql += " ORDER BY number, id"
-        return [dict(r) for r in self.db.conn.execute(sql, a)]
+        return [dict(r) for r in self.db.conn.execute(sql + " ORDER BY number, id", a)]
 
     def calc(self, r):
         s = self.s
@@ -198,21 +221,46 @@ class ToolingCalcDialog(tk.Toplevel):
         d["sale_vat"] = d["sale"] * (1 + s["vat"] / 100.0)
         return d
 
+    # ---------- заказчики ----------
+    def _load_custs(self):
+        self.custs = customers(self.db.conn)
+        self.cmap = {c["id"]: c["name"] for c in self.custs}
+
+    def cust_name(self, cid):
+        try:
+            return self.cmap.get(int(cid or 0), "")
+        except Exception:
+            return ""
+
+    def cust_id_by_name(self, name):
+        for c in self.custs:
+            if c["name"] == name:
+                return c["id"]
+        return 0
+
+    def customers_db(self):
+        CustomersDialog(self, self.db.conn, on_changed=self.reload)
+
     # ---------- таблица ----------
     def reload(self):
         self._kill_editor()
+        self._load_custs()
         for t in (self.tree, self.ftree):
             for i in t.get_children():
                 t.delete(i)
         sums = {}
-        for r in self.rows():
+        data = self.rows()
+        for r in data:
             c = self.calc(r)
             vals = []
             for k, _, _ in COLS:
-                if k in ("num", "name", "make"):
+                if k == "customer":
+                    vals.append(self.cust_name(r.get("customer_id")))
+                elif k in ("num", "name", "make"):
                     vals.append(r.get(k, ""))
-                elif k in ("paint",):
+                elif k == "paint":
                     vals.append(money(r["paint"]))
+                    sums[k] = sums.get(k, 0) + num(r["paint"])
                 elif k in c:
                     vals.append(money(c[k]))
                     sums[k] = sums.get(k, 0) + c[k]
@@ -221,20 +269,27 @@ class ToolingCalcDialog(tk.Toplevel):
                     sums[k] = sums.get(k, 0) + num(r.get(k))
             self.tree.insert("", tk.END, iid=str(r["id"]), values=vals)
             self.ftree.insert("", tk.END, iid=str(r["id"]), values=(
-                r["number"], r["name"], money(c["sale"]), money(c["sale_vat"]),
-                qty(r["term_qty"]), r["term_unit"], r["note"]))
-        tv = ["", "ИТОГО", ""]
-        for k, _, _ in COLS[3:]:
-            tv.append(money(sums.get(k, 0)) if k.endswith("_cost") or k in
-                      ("paint", "total", "total_coef", "sale") else qty(sums.get(k, 0)))
+                self.cust_name(r.get("customer_id")), r["number"], r["name"],
+                money(c["sale"]), money(c["sale_vat"]), qty(r["term_qty"]),
+                r["term_unit"], r["note"]))
+        tv = []
+        for k, _, _ in COLS:
+            if k == "name":
+                tv.append("ИТОГО")
+            elif k in ("customer", "num", "make"):
+                tv.append("")
+            elif k.endswith("_cost") or k in MONEY_KEYS:
+                tv.append(money(sums.get(k, 0)))
+            else:
+                tv.append(qty(sums.get(k, 0)))
         self.tree.insert("", tk.END, iid="__sum", values=tv, tags=("sum",))
         self.lbl.config(text="позиций: %d · продажа без НДС: %s · с НДС: %s" % (
-            len(self.rows()), money(sums.get("sale", 0)),
+            len(data), money(sums.get("sale", 0)),
             money(sums.get("sale", 0) * (1 + self.s["vat"] / 100.0))))
 
     def _sync_sel(self, e=None):
         s = self.tree.selection()
-        if s and s[0] != "__sum":
+        if s and s[0] != "__sum" and self.ftree.exists(s[0]):
             self.ftree.selection_set(s[0])
             self.ftree.see(s[0])
 
@@ -284,6 +339,34 @@ class ToolingCalcDialog(tk.Toplevel):
         self._kill_editor()
         rid = int(row)
         rec = self._get(rid)
+
+        if key == "customer":
+            fr = ttk.Frame(tree)
+            fr.place(x=x, y=y, width=w, height=h)
+            cb = ttk.Combobox(fr, values=[c["name"] for c in self.custs], state="readonly")
+            cur = self.cust_name(rec.get("customer_id"))
+            if cur:
+                cb.set(cur)
+            cb.pack(side=tk.LEFT, fill="both", expand=True)
+
+            def plus():
+                nid = ask_new_customer(self, self.db.conn, cb.get())
+                if nid:
+                    self._load_custs()
+                    cb["values"] = [c["name"] for c in self.custs]
+                    cb.set(self.cust_name(nid))
+                    self._kill_editor()
+                    self._upd(rid, "customer_id", nid)
+
+            ttk.Button(fr, text="+", width=2, command=plus).pack(side=tk.RIGHT)
+            cb.focus_set()
+            cb.bind("<<ComboboxSelected>>",
+                    lambda ev: (self._kill_editor(),
+                                self._upd(rid, "customer_id", self.cust_id_by_name(cb.get()))))
+            cb.bind("<Escape>", lambda ev: self._kill_editor())
+            self._editor = fr
+            return
+
         cur = rec.get(key, "")
         if key in ("make", "term_unit"):
             wdg = ttk.Combobox(tree, values=["да", "нет"] if key == "make" else UNITS,
@@ -292,14 +375,11 @@ class ToolingCalcDialog(tk.Toplevel):
             wdg.place(x=x, y=y, width=w, height=h)
             wdg.focus_set()
             wdg.bind("<<ComboboxSelected>>",
-                     lambda ev: (self._upd(rid, key, wdg.get()), self._kill_editor()))
+                     lambda ev: (self._kill_editor(), self._upd(rid, key, wdg.get())))
             wdg.bind("<Escape>", lambda ev: self._kill_editor())
-            wdg.bind("<FocusOut>", lambda ev: self._kill_editor())
         else:
             wdg = ttk.Entry(tree)
             raw = cur if key in ("name", "note") else qty(cur)
-            if key == "paint":
-                raw = qty(cur)
             wdg.insert(0, str(raw))
             wdg.select_range(0, tk.END)
             wdg.place(x=x, y=y, width=w, height=h)
@@ -401,7 +481,7 @@ class ToolingCalcDialog(tk.Toplevel):
         r = self._get(rid)
         win = tk.Toplevel(self)
         win.title("Позиция №%s — все поля" % r["number"])
-        win.geometry("640x700")
+        win.geometry("660x740")
         win.transient(self)
         f = ttk.Frame(win, padding=12)
         f.pack(fill="both", expand=True)
@@ -409,6 +489,21 @@ class ToolingCalcDialog(tk.Toplevel):
         e_num = ttk.Entry(f, width=10)
         e_num.insert(0, str(r["number"]))
         e_num.grid(row=0, column=1, sticky="w", pady=2)
+        ttk.Label(f, text="Заказчик").grid(row=0, column=2, sticky="e", padx=(10, 4))
+        cf = ttk.Frame(f)
+        cf.grid(row=0, column=3, sticky="ew")
+        c_cust = ttk.Combobox(cf, values=[c["name"] for c in self.custs], state="readonly", width=24)
+        c_cust.set(self.cust_name(r.get("customer_id")))
+        c_cust.pack(side=tk.LEFT, fill="x", expand=True)
+
+        def plus2():
+            nid = ask_new_customer(win, self.db.conn, c_cust.get())
+            if nid:
+                self._load_custs()
+                c_cust["values"] = [c["name"] for c in self.custs]
+                c_cust.set(self.cust_name(nid))
+
+        ttk.Button(cf, text="+", width=2, command=plus2).pack(side=tk.RIGHT)
         ttk.Label(f, text="Наименование").grid(row=1, column=0, sticky="w")
         e_name = ttk.Entry(f, width=44)
         e_name.insert(0, r["name"] or "")
@@ -460,14 +555,14 @@ class ToolingCalcDialog(tk.Toplevel):
         def save():
             vals = {"number": int(num(e_num.get())), "name": e_name.get().strip(),
                     "make": c_make.get(), "project_name": e_proj.get().strip(),
+                    "customer_id": self.cust_id_by_name(c_cust.get()),
                     "term_qty": num(e_tq.get()), "term_unit": c_tu.get(),
                     "note": t_note.get("1.0", tk.END).strip(),
                     "updated_at": datetime.now().strftime("%d.%m.%Y %H:%M:%S")}
             for k in ents:
                 vals[k] = num(ents[k].get())
-            sets = ",".join(k + "=?" for k in vals)
-            self.db.conn.execute("UPDATE tooling_items SET %s WHERE id=?" % sets,
-                                 list(vals.values()) + [rid])
+            self.db.conn.execute("UPDATE tooling_items SET %s WHERE id=?" %
+                                 ",".join(k + "=?" for k in vals), list(vals.values()) + [rid])
             self.db.conn.commit()
             win.destroy()
             self.reload()
@@ -487,6 +582,7 @@ class ToolingCalcDialog(tk.Toplevel):
         try:
             import openpyxl
             from openpyxl.styles import Font, Alignment
+            from openpyxl.utils import get_column_letter
         except ImportError:
             messagebox.showerror("Экспорт", "Нужен openpyxl: pip install openpyxl", parent=self)
             return
@@ -502,58 +598,68 @@ class ToolingCalcDialog(tk.Toplevel):
             sh.cell(i, 2, self.s[k])
         sh.column_dimensions["A"].width = 42
         ws = wb.create_sheet("Расчеты")
-        h1 = ["№", "Наименование", "Изготовление", "Конструктор", "", "Прижимы", "",
+        h1 = ["Заказчик", "№", "Наименование", "Изготовление", "Конструктор", "", "Прижимы", "",
               "Пневматика", "", "Мотор", "", "Металл", "", "Обработка", "", "Сборка", "",
               "3D сканирование", "", "Покраска", "Итого с/с", "Итого с/с с коэфф",
               "Итого продажа без НДС"]
-        h2 = ["№", "Наименование", "Изготовление", "Дней", "Стоимость", "кол-во", "Стоимость",
-              "кол-во", "Стоимость", "кол-во", "Стоимость", "Вес", "Стоимость", "Часы",
-              "Стоимость", "Часы", "Стоимость", "дней", "Стоимость", "Покраска",
-              "Итого с/с", "Итого с/с с коэфф", "Итого продажа без НДС"]
+        h2 = ["Заказчик", "№", "Наименование", "Изготовление", "Дней", "Стоимость",
+              "кол-во", "Стоимость", "кол-во", "Стоимость", "кол-во", "Стоимость",
+              "Вес", "Стоимость", "Часы", "Стоимость", "Часы", "Стоимость",
+              "дней", "Стоимость", "Покраска", "Итого с/с", "Итого с/с с коэфф",
+              "Итого продажа без НДС"]
         ws.append(h1)
         ws.append(h2)
         for row in (1, 2):
             for c in ws[row]:
                 c.font = Font(bold=True)
                 c.alignment = Alignment(horizontal="center", wrap_text=True)
+            ws.row_dimensions[row].height = 32
         fs = wb.create_sheet("Итоговая цена")
-        fs.append(["№", "Наименование", "Цена без НДС", "Цена с НДС",
+        fs.append(["Заказчик", "№", "Наименование", "Цена без НДС", "Цена с НДС",
                    "СРОК кол-во", "СРОК единицы", "Примечание"])
         for c in fs[1]:
             c.font = Font(bold=True)
         r = 3
         for it in self.rows():
-            ws.cell(r, 1, it["number"])
-            ws.cell(r, 2, it["name"])
-            ws.cell(r, 3, it["make"])
-            pairs = [("c_days", 4, 5, 1), ("cl_qty", 6, 7, 2), ("pn_qty", 8, 9, 3),
-                     ("mo_qty", 10, 11, 4), ("mt_kg", 12, 13, 5), ("ma_h", 14, 15, 6),
-                     ("as_h", 16, 17, 7), ("sc_days", 18, 19, 8)]
+            cn = self.cust_name(it.get("customer_id"))
+            ws.cell(r, 1, cn)
+            ws.cell(r, 2, it["number"])
+            ws.cell(r, 3, it["name"])
+            ws.cell(r, 4, it["make"])
+            pairs = [("c_days", 5, 6, 1), ("cl_qty", 7, 8, 2), ("pn_qty", 9, 10, 3),
+                     ("mo_qty", 11, 12, 4), ("mt_kg", 13, 14, 5), ("ma_h", 15, 16, 6),
+                     ("as_h", 17, 18, 7), ("sc_days", 19, 20, 8)]
             for key, cq, cc, srow in pairs:
                 ws.cell(r, cq, num(it[key]))
-                ws.cell(r, cc, "=%s%d*Настройки!$B$%d" % (
-                    openpyxl.utils.get_column_letter(cq), r, srow))
-            ws.cell(r, 20, num(it["paint"]))
-            ws.cell(r, 21, "=SUM(E{0},G{0},I{0},K{0},M{0},O{0},Q{0},S{0},T{0})".format(r))
-            ws.cell(r, 22, "=U%d*Настройки!$B$9" % r)
-            ws.cell(r, 23, "=V%d*Настройки!$B$10" % r)
-            fs.cell(r - 1, 1, it["number"])
-            fs.cell(r - 1, 2, it["name"])
-            fs.cell(r - 1, 3, "=Расчеты!W%d" % r)
-            fs.cell(r - 1, 4, "=C%d*(1+Настройки!$B$11/100)" % (r - 1))
-            fs.cell(r - 1, 5, num(it["term_qty"]))
-            fs.cell(r - 1, 6, it["term_unit"])
-            fs.cell(r - 1, 7, it["note"])
+                ws.cell(r, cc, "=%s%d*Настройки!$B$%d" % (get_column_letter(cq), r, srow))
+            ws.cell(r, 21, num(it["paint"]))
+            ws.cell(r, 22, "=SUM(F{0},H{0},J{0},L{0},N{0},P{0},R{0},T{0},U{0})".format(r))
+            ws.cell(r, 23, "=V%d*Настройки!$B$9" % r)
+            ws.cell(r, 24, "=W%d*Настройки!$B$10" % r)
+            fr = r - 1
+            fs.cell(fr, 1, cn)
+            fs.cell(fr, 2, it["number"])
+            fs.cell(fr, 3, it["name"])
+            fs.cell(fr, 4, "=Расчеты!X%d" % r)
+            fs.cell(fr, 5, "=D%d*(1+Настройки!$B$11/100)" % fr)
+            fs.cell(fr, 6, num(it["term_qty"]))
+            fs.cell(fr, 7, it["term_unit"])
+            fs.cell(fr, 8, it["note"])
             r += 1
-        for sheet, cols in ((ws, range(5, 24)), (fs, (3, 4))):
-            for row in sheet.iter_rows(min_row=2 if sheet is fs else 3):
-                for c in row:
-                    if c.column in cols:
-                        c.number_format = '#,##0.00 ₽'
-        ws.column_dimensions["B"].width = 30
-        fs.column_dimensions["B"].width = 30
-        fs.column_dimensions["G"].width = 40
-        ws.freeze_panes = "D3"
+        for row in ws.iter_rows(min_row=3):
+            for c in row:
+                if c.column in (6, 8, 10, 12, 14, 16, 18, 20, 21, 22, 23, 24):
+                    c.number_format = '#,##0.00 ₽'
+        for row in fs.iter_rows(min_row=2):
+            for c in row:
+                if c.column in (4, 5):
+                    c.number_format = '#,##0.00 ₽'
+        ws.column_dimensions["A"].width = 26
+        ws.column_dimensions["C"].width = 30
+        fs.column_dimensions["A"].width = 26
+        fs.column_dimensions["C"].width = 30
+        fs.column_dimensions["H"].width = 40
+        ws.freeze_panes = "E3"
         try:
             wb.save(path)
             messagebox.showinfo("Экспорт", "Сохранено:\n" + path, parent=self)
