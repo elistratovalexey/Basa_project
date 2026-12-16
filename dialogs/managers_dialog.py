@@ -1,11 +1,11 @@
 # -*- coding: utf-8 -*-
-"""База менеджеров: справочник + быстрый выбор."""
+"""База менеджеров: справочник, быстрый выбор, контроль использования."""
 import tkinter as tk
 from tkinter import ttk, messagebox
 
-FIELDS = [("name", "ФИО", 230), ("short_name", "Кратко", 120),
-          ("position", "Должность", 160), ("phone", "Телефон", 120),
-          ("email", "E-mail", 170), ("note", "Примечание", 230)]
+FIELDS = [("name", "ФИО", 240), ("short_name", "Кратко", 120),
+          ("position", "Должность", 165), ("phone", "Телефон", 125),
+          ("email", "E-mail", 175), ("note", "Примечание", 240)]
 
 
 def ensure_managers(conn):
@@ -66,7 +66,7 @@ def add_manager(conn, vals):
 def ask_new_manager(parent, conn, prefill=""):
     win = tk.Toplevel(parent)
     win.title("Новый менеджер")
-    win.geometry("470x330")
+    win.geometry("480x340")
     win.transient(parent)
     f = ttk.Frame(win, padding=12)
     f.pack(fill="both", expand=True)
@@ -94,6 +94,7 @@ def ask_new_manager(parent, conn, prefill=""):
     ttk.Button(b, text="Сохранить", command=save).pack(side=tk.LEFT, padx=4)
     ttk.Button(b, text="Отмена", command=win.destroy).pack(side=tk.LEFT, padx=4)
     win.bind("<Escape>", lambda e: win.destroy())
+    win.bind("<Return>", lambda e: save())
     ents["name"].focus_set()
     win.grab_set()
     parent.wait_window(win)
@@ -105,35 +106,41 @@ class ManagersDialog(tk.Toplevel):
         super().__init__(parent)
         self.conn, self.on_changed = conn, on_changed
         self.title("База менеджеров")
-        self.geometry("1080x600")
+        self.geometry("1120x620")
         self.transient(parent)
         self._id = None
         ensure_managers(conn)
+
+        st = ttk.Style(self)
+        st.configure("Mgr.Treeview", rowheight=26)
+        st.configure("Mgr.Treeview.Heading", padding=(4, 9, 4, 9), font=("Arial", 9, "bold"))
 
         bar = ttk.Frame(self, padding=(10, 8))
         bar.pack(fill="x")
         ttk.Button(bar, text="Добавить", command=self.new).pack(side=tk.LEFT, padx=3)
         ttk.Button(bar, text="Удалить", command=self.delete).pack(side=tk.LEFT, padx=3)
         ttk.Label(bar, text="Поиск:").pack(side=tk.LEFT, padx=(12, 4))
-        self.e_find = ttk.Entry(bar, width=26)
+        self.e_find = ttk.Entry(bar, width=28)
         self.e_find.pack(side=tk.LEFT)
         self.e_find.bind("<KeyRelease>", lambda e: self.reload())
         self.lbl = ttk.Label(bar, text="", foreground="#0a58ca")
         self.lbl.pack(side=tk.RIGHT)
 
-        mid = ttk.LabelFrame(self, text="Менеджеры", padding=6)
+        mid = ttk.LabelFrame(self, text="Менеджеры (двойной клик — правка)", padding=6)
         mid.pack(fill="both", expand=True, padx=10, pady=4)
-        cols = [k for k, _, _ in FIELDS]
-        self.tree = ttk.Treeview(mid, columns=cols, show="headings", height=12)
+        self.tree = ttk.Treeview(mid, columns=[k for k, _, _ in FIELDS], show="headings",
+                                 height=12, style="Mgr.Treeview")
         for k, lab, w in FIELDS:
             self.tree.heading(k, text=lab)
             self.tree.column(k, width=w, anchor="w")
         vs = ttk.Scrollbar(mid, orient=tk.VERTICAL, command=self.tree.yview)
         hs = ttk.Scrollbar(mid, orient=tk.HORIZONTAL, command=self.tree.xview)
         self.tree.configure(yscroll=vs.set, xscroll=hs.set)
-        self.tree.pack(side=tk.LEFT, fill="both", expand=True)
-        vs.pack(side=tk.RIGHT, fill="y")
-        hs.pack(side=tk.BOTTOM, fill="x")
+        self.tree.grid(row=0, column=0, sticky="nsew")
+        vs.grid(row=0, column=1, sticky="ns")
+        hs.grid(row=1, column=0, sticky="ew")
+        mid.grid_rowconfigure(0, weight=1)
+        mid.grid_columnconfigure(0, weight=1)
         self.tree.bind("<<TreeviewSelect>>", self.pick)
         self.tree.bind("<Double-1>", lambda e: self.new(edit=True))
 
@@ -173,7 +180,7 @@ class ManagersDialog(tk.Toplevel):
             self.tree.insert("", tk.END, iid=str(r["id"]),
                              values=[r.get(k) or "" for k, _, _ in FIELDS])
             n += 1
-        self.lbl.config(text="менеджеров: %d" % n)
+        self.lbl.config(text="менеджеров: %d" % n, foreground="#0a58ca")
 
     def pick(self, e=None):
         s = self.tree.selection()
