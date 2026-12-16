@@ -101,6 +101,10 @@ class MainActivity : AppCompatActivity() {
             "Дубли" to "duplicates",
             "Поставщики" to "supplier_rating",
             "Праздники" to "holidays",
+            "Транспорт" to "transport",
+            "Справочники транспорта" to "transport_dirs",
+            "Оснастка" to "tooling",
+            "Зависимости" to "pf_links",
             "Переписка" to "correspondence",
             "Номенклатура" to "nomenclature",
             "Справочники" to "directories"

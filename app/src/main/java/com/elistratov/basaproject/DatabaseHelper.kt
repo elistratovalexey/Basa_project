@@ -160,6 +160,10 @@ class DatabaseHelper(private val context: Context) : SQLiteOpenHelper(context, "
             "duplicates" -> orderDuplicates(project)
             "supplier_rating" -> supplierRating(project)
             "holidays" -> holidaysReport(null)
+            "transport" -> transportReport(project)
+            "transport_dirs" -> transportDirs()
+            "tooling" -> toolingReport(project)
+            "pf_links" -> pfLinksReport(project)
             else -> emptyList()
         }
         val q = search.trim().lowercase()
@@ -1218,6 +1222,376 @@ class DatabaseHelper(private val context: Context) : SQLiteOpenHelper(context, "
             for ((sup, cn) in sups) sb.append("\n• $sup → $cn")
             out.add(0, TabRecord("🌍 Поставщики и страны (${sups.size})", sb.toString()))
         }
+        return out
+    }
+
+
+    // ================= ТРАНСПОРТ · ОСНАСТКА · ЗАВИСИМОСТИ =================
+    private fun trNum(v: Any?): Double {
+        if (v == null) return 0.0
+        val s = v.toString().replace(" ", "").replace("\u00a0", "").replace(",", ".").trim()
+        return s.toDoubleOrNull() ?: 0.0
+    }
+
+    private fun trQty(v: Double): String =
+        if (v == v.toLong().toDouble()) v.toLong().toString() else String.format("%.3f", v).trimEnd('0').trimEnd('.')
+
+    private fun trMoney(v: Double): String = String.format("%,.2f", v).replace(',', ' ') + " ₽"
+
+    private fun trDate(s: String?): String {
+        val t = (s ?: "").trim()
+        if (t.isEmpty()) return "—"
+        val fmts = listOf("dd-MM-yy", "dd.MM.yyyy", "dd.MM.yy", "yyyy-MM-dd HH:mm:ss", "yyyy-MM-dd")
+        for (f in fmts) {
+            try {
+                val d = java.text.SimpleDateFormat(f, java.util.Locale.getDefault()).parse(t)
+                if (d != null) return java.text.SimpleDateFormat("dd-MM-yy", java.util.Locale.getDefault()).format(d)
+            } catch (e: Exception) { }
+        }
+        return t
+    }
+
+    private fun trTime(s: String?): String {
+        val t = (s ?: "").trim()
+        val m = Regex("^(\\d{1,2})[:.](\\d{2})").find(t) ?: return if (t.isEmpty()) "—" else t
+        return m.groupValues[1].toInt().toString() + ":" + m.groupValues[2]
+    }
+
+    private fun trOrgField(name: String, field: String): String {
+        if (!tableExists("transport_orgs") || name.isEmpty()) return ""
+        var out = ""
+        rows("SELECT $field AS v FROM transport_orgs WHERE name=?", arrayOf(name)) { c -> out = c.s("v") }
+        return out
+    }
+
+    private fun trOrgList(orgId: Int, table: String, col: String): List<String> {
+        val out = mutableListOf<String>()
+        if (!tableExists(table)) return out
+        rows("SELECT $col AS v FROM $table WHERE org_id=? ORDER BY $col", arrayOf(orgId.toString())) { c ->
+            val v = c.s("v"); if (v.isNotEmpty()) out.add(v)
+        }
+        return out
+    }
+
+    data class TrPlace(val id: Int, val name: String, val weight: Double,
+                       val len: Double, val wid: Double, val hei: Double, val note: String)
+
+    private fun trPlaces(oid: Int): List<TrPlace> {
+        val out = mutableListOf<TrPlace>()
+        if (!tableExists("transport_items")) return out
+        val hasPos = try {
+            var p = false
+            rows("PRAGMA table_info(transport_items)") { c -> if (c.s("name") == "pos") p = true }
+            p
+        } catch (e: Exception) { false }
+        val order = if (hasPos) "pos, id" else "id"
+        rows("SELECT id,name,weight,length,width,height,note FROM transport_items " +
+             "WHERE order_id=? ORDER BY $order", arrayOf(oid.toString())) { c ->
+            out.add(TrPlace(c.i("id"), c.s("name"), c.d("weight"), c.d("length"),
+                            c.d("width"), c.d("height"), c.s("note")))
+        }
+        return out
+    }
+
+    /** ЗАКАЗ ТРАНСПОРТА: заявки с местами, габаритами, ИНН и итогами. */
+    fun transportReport(project: String?): List<TabRecord> {
+        val out = mutableListOf<TabRecord>()
+        if (!isDatabaseReady() || !tableExists("transport_orders")) {
+            return listOf(TabRecord("Транспорт не заполнен",
+                "Заполняется в Windows: кнопка «ЗАКАЗ ТРАНСПОРТА».\nПосле заполнения синхронизируйте базу."))
+        }
+        val where = if (!project.isNullOrEmpty()) "WHERE project_name=?" else ""
+        val args = if (!project.isNullOrEmpty()) arrayOf(project) else emptyArray()
+        var totalW = 0.0; var totalV = 0.0; var totalN = 0
+        rows("SELECT * FROM transport_orders $where ORDER BY id DESC", args) { c ->
+            val oid = c.i("id")
+            val fo = c.s("from_org"); val to = c.s("to_org")
+            val fi = trOrgField(fo, "inn"); val ti = trOrgField(to, "inn")
+            val places = trPlaces(oid)
+            var w = 0.0; var v = 0.0; var lsum = 0.0; var mw = 0.0; var mh = 0.0
+            for (p in places) {
+                w += p.weight; v += p.len * p.wid * p.hei; lsum += p.len
+                if (p.wid > mw) mw = p.wid
+                if (p.hei > mh) mh = p.hei
+            }
+            totalW += w; totalV += v; totalN += places.size
+            val sb = StringBuilder()
+            sb.append("ЗАЯВКА №").append(oid).append("\n")
+            sb.append("Дата заказа: ").append(trDate(c.s("order_date"))).append("\n")
+            sb.append("Плательщик: ").append(c.s("payer")).append("\n")
+            sb.append("Дата отправки: ").append(trDate(c.s("ship_date")))
+              .append("   Время подачи: ").append(trTime(c.s("ship_time"))).append("\n")
+            sb.append("Тип отправки: ").append(c.s("send_type")).append("\n")
+            sb.append("Доставка: ").append(c.s("delivery")).append("\n")
+            sb.append("Упаковка: ").append(c.s("packing")).append("\n")
+            sb.append("Тип машины: ").append(c.s("truck_type")).append("\n")
+            sb.append("ПРОЕКТ: ").append(c.s("project_name").ifEmpty { "без проекта" }).append("\n")
+            sb.append("\nЗАБРАТЬ ГРУЗ\n")
+            sb.append("Организация: ").append(fo).append("\n")
+            sb.append("ИНН: ").append(fi.ifEmpty { "—" }).append("\n")
+            sb.append("Адрес: ").append(c.s("from_addr")).append("\n")
+            sb.append("Контакт: ").append(c.s("from_contact")).append("\n")
+            sb.append("Телефон: ").append(c.s("from_phone")).append("\n")
+            sb.append("\nОТДАТЬ ГРУЗ\n")
+            sb.append("Организация: ").append(to).append("\n")
+            sb.append("ИНН: ").append(ti.ifEmpty { "—" }).append("\n")
+            sb.append("Адрес: ").append(c.s("to_addr")).append("\n")
+            sb.append("Контакт: ").append(c.s("to_contact")).append("\n")
+            sb.append("Телефон: ").append(c.s("to_phone")).append("\n")
+            sb.append("\nРАЗМЕРЫ (порядок погрузки)\n")
+            if (places.isEmpty()) sb.append("— места не заданы —\n")
+            for ((idx, p) in places.withIndex()) {
+                sb.append(idx + 1).append(". ").append(p.name).append("\n")
+                sb.append("   ").append(trQty(p.weight)).append(" кг · ")
+                  .append(trQty(p.len)).append("×").append(trQty(p.wid)).append("×")
+                  .append(trQty(p.hei)).append(" м · объём ")
+                  .append(trQty(p.len * p.wid * p.hei)).append(" м³")
+                if (p.note.isNotEmpty()) sb.append(" · ").append(p.note)
+                sb.append("\n")
+            }
+            sb.append("\nИтого: мест ").append(places.size).append(" · вес ").append(trQty(w))
+              .append(" кг · объём ").append(trQty(v)).append(" м³\n")
+            sb.append("Сумма длин ").append(trQty(lsum)).append(" м · макс Ш×В ")
+              .append(trQty(mw)).append("×").append(trQty(mh)).append(" м\n")
+            val dr = c.s("driver")
+            if (dr.isNotEmpty()) {
+                sb.append("\nВОДИТЕЛЬ И АВТО\n").append(dr).append("\n")
+                sb.append("Телефон: ").append(c.s("driver_phone")).append("\n")
+                if (c.s("driver_passport").isNotEmpty())
+                    sb.append("Паспорт: ").append(c.s("driver_passport")).append("\n")
+                if (c.s("driver_license").isNotEmpty())
+                    sb.append("ВУ: ").append(c.s("driver_license")).append("\n")
+                sb.append("Авто: ").append(c.s("car_model")).append(" ")
+                  .append(c.s("car_number")).append("\n")
+            }
+            if (c.s("note").isNotEmpty()) sb.append("\nКомментарии:\n").append(c.s("note")).append("\n")
+            if (c.s("driver_note").isNotEmpty())
+                sb.append("\nКомментарии для водителя:\n").append(c.s("driver_note")).append("\n")
+            out.add(TabRecord(
+                "№$oid · ${trDate(c.s("ship_date"))} · ${short(to.ifEmpty { fo }, 22)} · ${trQty(w)} кг",
+                sb.toString()))
+        }
+        if (out.isEmpty()) {
+            out.add(TabRecord("Заявок нет", "В этом проекте заявок на транспорт нет."))
+        } else {
+            out.add(0, TabRecord("🚚 Итого по транспорту (${out.size})",
+                "Заявок: ${out.size}\nМест всего: $totalN\nВес всего: ${trQty(totalW)} кг\n" +
+                "Объём всего: ${trQty(totalV)} м³\n\n" +
+                "Заявки создаются в Windows: «ЗАКАЗ ТРАНСПОРТА».\n" +
+                "Текст заявки можно выделить и переслать водителю."))
+        }
+        return out
+    }
+
+    /** Справочники транспорта: организации с реквизитами, адреса, контакты, водители, машины. */
+    fun transportDirs(): List<TabRecord> {
+        val out = mutableListOf<TabRecord>()
+        if (!isDatabaseReady() || !tableExists("transport_orgs")) {
+            return listOf(TabRecord("Справочники пусты", "Заполняются в Windows: «ЗАКАЗ ТРАНСПОРТА» → «Организации»."))
+        }
+        rows("SELECT * FROM transport_orgs ORDER BY name COLLATE NOCASE") { c ->
+            val oid = c.i("id"); val nm = c.s("name")
+            val sb = StringBuilder("Организация: $nm\n")
+            sb.append("ИНН: ").append(c.s("inn").ifEmpty { "—" }).append("\n")
+            sb.append("КПП: ").append(c.s("kpp").ifEmpty { "—" }).append("\n")
+            sb.append("ОГРН: ").append(c.s("ogrn").ifEmpty { "—" }).append("\n")
+            val la = c.s("legal_address")
+            if (la.isNotEmpty()) sb.append("Юр. адрес: ").append(la).append("\n")
+            val addrs = trOrgList(oid, "transport_addresses", "address")
+            sb.append("\nАдреса (${addrs.size}):")
+            if (addrs.isEmpty()) sb.append("\n— нет —")
+            for (a in addrs) sb.append("\n• ").append(a)
+            sb.append("\n\nКонтакты:")
+            var nc = 0
+            rows("SELECT name,phone,position FROM transport_contacts WHERE org_id=? ORDER BY name COLLATE NOCASE",
+                 arrayOf(oid.toString())) { k ->
+                nc++
+                sb.append("\n• ").append(k.s("name"))
+                if (k.s("phone").isNotEmpty()) sb.append(" · ").append(k.s("phone"))
+                if (k.s("position").isNotEmpty()) sb.append(" · ").append(k.s("position"))
+            }
+            if (nc == 0) sb.append("\n— нет —")
+            out.add(TabRecord("$nm · ИНН ${c.s("inn").ifEmpty { "—" }}", sb.toString()))
+        }
+        if (tableExists("transport_drivers")) {
+            val sb = StringBuilder("Водители (запоминаются автоматически):")
+            var n = 0
+            rows("SELECT * FROM transport_drivers ORDER BY name COLLATE NOCASE") { c ->
+                n++
+                sb.append("\n\n• ").append(c.s("name"))
+                if (c.s("phone").isNotEmpty()) sb.append("\n  тел: ").append(c.s("phone"))
+                if (c.s("car_model").isNotEmpty() || c.s("car_number").isNotEmpty())
+                    sb.append("\n  авто: ").append(c.s("car_model")).append(" ").append(c.s("car_number"))
+                if (c.s("license").isNotEmpty()) sb.append("\n  ВУ: ").append(c.s("license"))
+            }
+            if (n > 0) out.add(TabRecord("👤 Водители ($n)", sb.toString()))
+        }
+        if (tableExists("transport_cars")) {
+            val sb = StringBuilder("Машины:")
+            var n = 0
+            rows("SELECT * FROM transport_cars ORDER BY number COLLATE NOCASE") { c ->
+                n++; sb.append("\n• ").append(c.s("number"))
+                if (c.s("model").isNotEmpty()) sb.append(" · ").append(c.s("model"))
+            }
+            if (n > 0) out.add(TabRecord("🚛 Машины ($n)", sb.toString()))
+        }
+        for ((t, title) in listOf("transport_payers" to "Плательщики",
+                                 "transport_send_types" to "Типы отправки",
+                                 "transport_deliveries" to "Типы доставки",
+                                 "transport_truck_types" to "Типы машин")) {
+            if (!tableExists(t)) continue
+            val sb = StringBuilder("$title:")
+            var n = 0
+            rows("SELECT name FROM $t ORDER BY name COLLATE NOCASE") { c ->
+                n++; sb.append("\n• ").append(c.s("name"))
+            }
+            if (n > 0) out.add(TabRecord("$title ($n)", sb.toString()))
+        }
+        if (out.isEmpty()) out.add(TabRecord("Нет данных", "Справочники не заполнены"))
+        return out
+    }
+
+    /** Расчёт оснастки: себестоимость по ставкам, коэффициенты, НДС. */
+    fun toolingReport(project: String?): List<TabRecord> {
+        val out = mutableListOf<TabRecord>()
+        if (!isDatabaseReady() || !tableExists("tooling_items")) {
+            return listOf(TabRecord("Расчёт оснастки не заполнен",
+                "Заполняется в Windows: кнопка «Расчёт оснастки».\nПосле заполнения синхронизируйте базу."))
+        }
+        val s = HashMap<String, Double>()
+        val def = mapOf("rate_day" to 7500.0, "rate_clamp" to 10000.0, "rate_pneum" to 105000.0,
+                        "rate_motor" to 250000.0, "rate_kg" to 300.0, "rate_hour_mach" to 5000.0,
+                        "rate_hour_ass" to 5000.0, "rate_scan" to 7500.0,
+                        "coef_cost" to 1.25, "coef_sale" to 2.0, "vat" to 22.0)
+        for ((k, v) in def) s[k] = v
+        if (tableExists("tooling_settings")) {
+            rows("SELECT * FROM tooling_settings WHERE id=1") { c ->
+                for (k in def.keys) { val v = c.d(k); if (v != 0.0) s[k] = v }
+            }
+        }
+        val cust = HashMap<Int, String>(); val mgr = HashMap<Int, String>()
+        if (tableExists("customers")) rows("SELECT id,name FROM customers") { c -> cust[c.i("id")] = c.s("name") }
+        if (tableExists("managers")) rows("SELECT id,name FROM managers") { c -> mgr[c.i("id")] = c.s("name") }
+        val where = if (!project.isNullOrEmpty()) "WHERE project_name=?" else ""
+        val args = if (!project.isNullOrEmpty()) arrayOf(project) else emptyArray()
+        var sumSale = 0.0; var sumCost = 0.0
+        rows("SELECT * FROM tooling_items $where ORDER BY number, id", args) { c ->
+            val cd = c.d("c_days") * s.getValue("rate_day")
+            val cl = c.d("cl_qty") * s.getValue("rate_clamp")
+            val pn = c.d("pn_qty") * s.getValue("rate_pneum")
+            val mo = c.d("mo_qty") * s.getValue("rate_motor")
+            val mt = c.d("mt_kg") * s.getValue("rate_kg")
+            val ma = c.d("ma_h") * s.getValue("rate_hour_mach")
+            val asm = c.d("as_h") * s.getValue("rate_hour_ass")
+            val sc = c.d("sc_days") * s.getValue("rate_scan")
+            val paint = c.d("paint")
+            val total = cd + cl + pn + mo + mt + ma + asm + sc + paint
+            val tc = total * s.getValue("coef_cost")
+            val sale = tc * s.getValue("coef_sale")
+            val vat = sale * (1 + s.getValue("vat") / 100.0)
+            sumCost += total; sumSale += sale
+            val sb = StringBuilder()
+            sb.append("ПОЗИЦИЯ №").append(c.i("number")).append(" · ").append(c.s("name")).append("\n")
+            sb.append("Изготовление: ").append(c.s("make")).append("\n")
+            sb.append("Заказчик: ").append(cust[c.i("customer_id")] ?: "—").append("\n")
+            sb.append("Менеджер: ").append(mgr[c.i("manager_id")] ?: "—").append("\n")
+            sb.append("Проект: ").append(c.s("project_name").ifEmpty { "без проекта" }).append("\n")
+            sb.append("\nРАСЧЁТ СЕБЕСТОИМОСТИ\n")
+            sb.append("Конструктор: ").append(trQty(c.d("c_days"))).append(" дн × ")
+              .append(trMoney(s.getValue("rate_day"))).append(" = ").append(trMoney(cd)).append("\n")
+            sb.append("Прижимы: ").append(trQty(c.d("cl_qty"))).append(" шт = ").append(trMoney(cl)).append("\n")
+            sb.append("Пневматика: ").append(trQty(c.d("pn_qty"))).append(" шт = ").append(trMoney(pn)).append("\n")
+            sb.append("Мотор: ").append(trQty(c.d("mo_qty"))).append(" шт = ").append(trMoney(mo)).append("\n")
+            sb.append("Металл: ").append(trQty(c.d("mt_kg"))).append(" кг = ").append(trMoney(mt)).append("\n")
+            sb.append("Обработка: ").append(trQty(c.d("ma_h"))).append(" ч = ").append(trMoney(ma)).append("\n")
+            sb.append("Сборка: ").append(trQty(c.d("as_h"))).append(" ч = ").append(trMoney(asm)).append("\n")
+            sb.append("3D сканирование: ").append(trQty(c.d("sc_days"))).append(" дн = ").append(trMoney(sc)).append("\n")
+            sb.append("Покраска: ").append(trMoney(paint)).append("\n")
+            sb.append("\nИтого с/с: ").append(trMoney(total)).append("\n")
+            sb.append("С коэфф ").append(trQty(s.getValue("coef_cost"))).append(": ").append(trMoney(tc)).append("\n")
+            sb.append("Продажа без НДС (×").append(trQty(s.getValue("coef_sale"))).append("): ")
+              .append(trMoney(sale)).append("\n")
+            sb.append("Цена с НДС ").append(trQty(s.getValue("vat"))).append("%: ").append(trMoney(vat)).append("\n")
+            sb.append("\nСрок: ").append(trQty(c.d("term_qty"))).append(" ").append(c.s("term_unit")).append("\n")
+            if (c.s("note").isNotEmpty()) sb.append("Примечание: ").append(c.s("note"))
+            out.add(TabRecord("№${c.i("number")} · ${short(c.s("name"), 22)} · ${trMoney(sale)}", sb.toString()))
+        }
+        if (out.isEmpty()) out.add(TabRecord("Позиций нет", "В этом проекте расчётов оснастки нет."))
+        else out.add(0, TabRecord("🧮 Итого по оснастке (${out.size})",
+            "Позиций: ${out.size}\nСебестоимость: ${trMoney(sumCost)}\n" +
+            "Продажа без НДС: ${trMoney(sumSale)}\n" +
+            "Продажа с НДС: ${trMoney(sumSale * (1 + s.getValue("vat") / 100.0))}\n\n" +
+            "Ставки и коэффициенты задаются в Windows: «Расчёт оснастки» → «Настройки»."))
+        return out
+    }
+
+    /** Зависимости сроков План-Факта: FS/SS/FF/SF + задержка. */
+    fun pfLinksReport(project: String?): List<TabRecord> {
+        val out = mutableListOf<TabRecord>()
+        if (!isDatabaseReady() || !tableExists("plan_fact_links")) {
+            return listOf(TabRecord("Зависимости не заданы",
+                "Задаются в Windows: План-Факт → «Зависимости…» или выделите 2 работы → «Связать FS»."))
+        }
+        var pid = 0
+        if (!project.isNullOrEmpty()) {
+            rows("SELECT id FROM projects WHERE name=?", arrayOf(project)) { c -> pid = c.i("id") }
+        }
+        val works = HashMap<Int, String>()
+        val wargs = if (pid > 0) arrayOf(pid.toString()) else emptyArray()
+        val wwhere = if (pid > 0) "WHERE project_id=?" else ""
+        rows("SELECT id,number,name,start_plan,end_plan FROM plan_fact $wwhere", wargs) { c ->
+            works[c.i("id")] = "№${c.i("number")} ${c.s("name")}"
+        }
+        val largs = if (pid > 0) arrayOf(pid.toString()) else emptyArray()
+        val lwhere = if (pid > 0) "WHERE project_id=?" else ""
+        val adj = HashMap<Int, MutableList<Int>>()
+        var n = 0
+        val sb = StringBuilder("Зависимости сроков (FS: начало ≥ окончание предшественника)\n")
+        rows("SELECT * FROM plan_fact_links $lwhere ORDER BY id", largs) { c ->
+            val w = c.i("work_id"); val p = c.i("depends_on")
+            val wn = works[w]; val pn = works[p]
+            if (wn != null && pn != null) {
+                n++
+                val t = c.s("link_type").ifEmpty { "FS" }.uppercase()
+                val lag = c.i("lag_days")
+                val eff = when (t) {
+                    "SS" -> "начало ≥ начало предшественника"
+                    "FF" -> "окончание ≥ окончание предшественника"
+                    "SF" -> "окончание ≥ начало предшественника"
+                    else -> "начало ≥ окончание предшественника"
+                }
+                sb.append("\n").append(n).append(". ").append(wn).append("\n   ← ").append(pn)
+                  .append("\n   тип ").append(t).append(" · ").append(eff)
+                if (lag != 0) sb.append(" + ").append(lag).append(" дн")
+                sb.append("\n")
+                adj.getOrPut(p) { mutableListOf() }.add(w)
+            }
+        }
+        if (n == 0) {
+            out.add(TabRecord("Зависимостей нет", "Для этого проекта связи не заданы."))
+            return out
+        }
+        out.add(TabRecord("🔗 Зависимости ($n)", sb.toString()))
+        val chain = StringBuilder("Цепочки исполнения (от работ без предшественников):\n")
+        val hasPred = HashSet<Int>()
+        for ((_, lst) in adj) for (x in lst) hasPred.add(x)
+        var shown = 0
+        for ((root, _) in adj) {
+            if (root in hasPred) continue
+            shown++
+            chain.append("\n").append(works[root] ?: "№$root")
+            var cur = root; var depth = 0
+            val seen = HashSet<Int>()
+            while (depth < 30) {
+                val nxt = adj[cur]?.firstOrNull() ?: break
+                if (nxt in seen) { chain.append("\n  ⚠ ЦИКЛ"); break }
+                seen.add(nxt)
+                chain.append("\n  → ").append(works[nxt] ?: "№$nxt")
+                cur = nxt; depth++
+            }
+        }
+        if (shown == 0) chain.append("\n(все работы имеют предшественников — проверьте циклы)")
+        out.add(TabRecord("⛓ Цепочки ($shown)", chain.toString()))
         return out
     }
 
