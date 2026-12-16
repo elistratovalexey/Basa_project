@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """ЗАКАЗ ТРАНСПОРТА: заявки, места/габариты, справочники, импорт Excel."""
 import os
+import pathlib
 import re
 import tkinter as tk
 from tkinter import ttk, messagebox, filedialog
@@ -390,12 +391,27 @@ def quick_add(parent, conn, table, prefill=""):
 
 # ======================= импорт Excel =======================
 def find_file(name):
-    home = pathlib.Path(os.path.expanduser("~"))
-    for d in (pathlib.Path(r"F:\Basa_project"), home / "Downloads", home / "Загрузки",
-              home / "Desktop", home / "Рабочий стол", pathlib.Path.cwd()):
-        p = d / name
-        if p.exists():
-            return p
+    """Ищет Excel в типичных папках пользователя и репозитория."""
+    home = os.path.expanduser("~")
+    dirs = [r"F:\Basa_project", os.getcwd(),
+            os.path.join(home, "Downloads"), os.path.join(home, "Загрузки"),
+            os.path.join(home, "Desktop"), os.path.join(home, "Рабочий стол"),
+            os.path.join(home, "Documents"), os.path.join(home, "Документы"),
+            os.path.join(home, "OneDrive", "Desktop"),
+            os.path.join(home, "OneDrive", "Рабочий стол"),
+            os.environ.get("TEMP", "")]
+    for d in dirs:
+        if d and os.path.isfile(os.path.join(d, name)):
+            return os.path.join(d, name)
+    for d in dirs[2:10]:
+        if not d or not os.path.isdir(d):
+            continue
+        base = d.rstrip(os.sep).count(os.sep)
+        for root, subs, files in os.walk(d):
+            if name in files:
+                return os.path.join(root, name)
+            if root.count(os.sep) - base >= 2:
+                subs[:] = []
     return None
 
 
