@@ -34,7 +34,6 @@ def fmtc(v):
 
 
 def pdate(v):
-    """Любой входной формат -> dd-mm-yy."""
     if v is None or v == "":
         return ""
     if isinstance(v, datetime):
@@ -63,7 +62,6 @@ def pdate(v):
 
 
 def ptime(v):
-    """09:00:00 -> 9:00."""
     s = str(v or "").strip()
     if not s:
         return ""
@@ -98,7 +96,7 @@ SCHEMA = [
 OCOLS = [("id", "Код", 50), ("order_date", "Дата заказа", 86), ("payer", "Плательщик", 170),
          ("ship_date", "Дата отправки", 92), ("ship_time", "Время подачи", 84),
          ("send_type", "Тип отправки", 135), ("delivery", "Доставка", 92),
-         ("places", "Кол-во мест", 78), ("weight", "Общий вес кг", 88),
+         ("places", "Кол-во мест ∑", 84), ("weight", "Общий вес кг ∑", 96),
          ("packing", "Упаковка", 80), ("truck_type", "Тип машины", 130),
          ("from_org", "ОТКУДА Организация", 195), ("from_addr", "ОТКУДА Адрес", 240),
          ("from_contact", "ОТКУДА Контакт", 150), ("from_phone", "ОТКУДА Телефон", 132),
@@ -124,6 +122,25 @@ DIR_OF = {"payer": ("transport_payers", "Плательщики"),
           "car_number": ("transport_cars", "Машины")}
 NUMF = {"places", "weight", "length", "width", "height"}
 DATEF = {"order_date", "ship_date"}
+CALC = {"places", "weight"}
+
+
+def sync_totals(conn, oid=None):
+    """Кол-во мест и общий вес = COUNT/SUM из таблицы мест (если места есть)."""
+    if oid is None:
+        ids = [r["id"] for r in conn.execute("SELECT id FROM transport_orders").fetchall()]
+    else:
+        ids = [oid]
+    n = 0
+    for i in ids:
+        r = conn.execute("SELECT COUNT(*) n, IFNULL(SUM(weight),0) w "
+                         "FROM transport_items WHERE order_id=?", (i,)).fetchone()
+        if r["n"]:
+            conn.execute("UPDATE transport_orders SET places=?, weight=? WHERE id=?",
+                         (r["n"], r["w"], i))
+            n += 1
+    conn.commit()
+    return n
 
 
 def ensure(conn):
@@ -146,6 +163,7 @@ def ensure(conn):
             n += 1
     if n:
         conn.commit()
+    sync_totals(conn)
     return n
 
 
@@ -231,12 +249,14 @@ def _table(data, widths, borders=False, header=False):
 
 
 def build_request_docx(path, o, items):
-    """Форма заявки как в PDF: шапка, ЗАБРАТЬ/ОТДАТЬ ГРУЗ, комментарии, лист РАЗМЕРЫ."""
+    """Шапка → ЗАБРАТЬ ГРУЗ → ОТДАТЬ ГРУЗ → РАЗМЕРЫ → комментарии. Без водителя, без разрыва страницы."""
+    tw = sum(num(i.get("weight")) for i in items)
     body = [_para("ЗАКАЗ ТРАНСПОРТА", bold=True, size=32, align="center", after=180)]
     head = [("Дата заказа", o.get("order_date")), ("Плательщик", o.get("payer")),
             ("Дата отправки", o.get("ship_date")), ("Время подачи", o.get("ship_time")),
             ("Тип отправки", o.get("send_type")), ("Доставка", o.get("delivery")),
-            ("Кол-во мест", fmt(o.get("places"))), ("Общий вес кг", fmt(o.get("weight"))),
+            ("Кол-во мест", fmt(len(items) if items else o.get("places"))),
+            ("Общий вес кг", fmtc(tw if items else o.get("weight"))),
             ("Упаковка", o.get("packing")), ("Тип машины", o.get("truck_type"))]
     if o.get("project_name"):
         head.append(("ПРОЕКТ", o.get("project_name")))
@@ -247,21 +267,7 @@ def build_request_docx(path, o, items):
                             ("Адрес", o.get(side + "_addr")),
                             ("Контакт", o.get(side + "_contact")),
                             ("Телефон", o.get(side + "_phone"))], [2600, 6900]))
-    dk = ("driver", "driver_phone", "driver_passport", "driver_license", "car_model", "car_number")
-    if any(o.get(k) for k in dk):
-        body.append(_para("ВОДИТЕЛЬ И АВТОМОБИЛЬ", bold=True, size=24, before=180, after=60))
-        body.append(_table([("Водитель", o.get("driver")), ("Телефон", o.get("driver_phone")),
-                            ("Паспортные данные", o.get("driver_passport")), ("ВУ", o.get("driver_license")),
-                            ("Модель авто", o.get("car_model")), ("Номер авто", o.get("car_number"))],
-                           [2600, 6900]))
-    if o.get("note"):
-        body.append(_para("Комментарии", bold=True, size=22, before=160, after=40))
-        body.append(_para(o.get("note"), size=20))
-    if o.get("driver_note"):
-        body.append(_para("Комментарии для водителя", bold=True, size=22, before=160, after=40))
-        body.append(_para(o.get("driver_note"), size=20))
-    body.append('<w:p><w:r><w:br w:type="page"/></w:r></w:p>')
-    body.append(_para("РАЗМЕРЫ", bold=True, size=28, align="center", after=140))
+    body.append(_para("РАЗМЕРЫ", bold=True, size=24, before=180, after=60))
     data = [["Наименование", "ВЕС кг", "ДЛИННА м", "ШИРИНА м", "ВЫСОТА м"]]
     for it in items:
         data.append([it.get("name"), fmtc(it.get("weight")), fmtc(it.get("length")),
@@ -269,9 +275,14 @@ def build_request_docx(path, o, items):
     if len(data) == 1:
         data.append(["— места не заданы —", "", "", "", ""])
     body.append(_table(data, [4700, 1200, 1200, 1200, 1200], borders=True, header=True))
-    tw = sum(num(i.get("weight")) for i in items)
     body.append(_para("Итого: мест %d · вес %s кг" % (len(items), fmtc(tw)),
-                      bold=True, size=20, before=140))
+                      bold=True, size=20, before=100))
+    if o.get("note"):
+        body.append(_para("Комментарии", bold=True, size=22, before=160, after=40))
+        body.append(_para(o.get("note"), size=20))
+    if o.get("driver_note"):
+        body.append(_para("Комментарии для водителя", bold=True, size=22, before=160, after=40))
+        body.append(_para(o.get("driver_note"), size=20))
     sect = ('<w:sectPr><w:footerReference w:type="default" r:id="rId2"/>'
             '<w:pgSz w:w="11906" w:h="16838"/>'
             '<w:pgMar w:top="850" w:right="850" w:bottom="850" w:left="1134" '
@@ -708,6 +719,7 @@ def import_excel(conn, orders_path, sizes_path, log=print):
             n_i += 1
         conn.commit()
         log("мест импортировано: %d" % n_i)
+    sync_totals(conn)
     return n_o, n_i
 
 
@@ -718,7 +730,7 @@ class TransportDialog(tk.Toplevel):
         self.db, self.conn, self.project, self.app = db, db.conn, project or "", app
         self.title("ЗАКАЗ ТРАНСПОРТА")
         self.geometry("1680x880"); self.transient(parent)
-        self.migrated = ensure(self.conn)
+        ensure(self.conn)
         self._ed = None
         self._oid = None
         st = ttk.Style(self)
@@ -747,7 +759,7 @@ class TransportDialog(tk.Toplevel):
                         command=self.reload).pack(side=tk.LEFT, padx=8)
         self.lbl = ttk.Label(bar, text="", foreground="#0a58ca"); self.lbl.pack(side=tk.RIGHT)
 
-        top = ttk.LabelFrame(self, text="Заявки на транспорт · двойной клик по ячейке — правка · даты в формате дд-мм-гг", padding=6)
+        top = ttk.LabelFrame(self, text="Заявки на транспорт · двойной клик — правка · даты дд-мм-гг · ∑ Кол-во мест и Общий вес считаются из таблицы мест", padding=6)
         top.pack(fill="both", expand=True, padx=10, pady=4)
         self.tree = ttk.Treeview(top, columns=[c[0] for c in OCOLS], show="headings", height=13, style="Tr.Treeview")
         for k, t, w in OCOLS:
@@ -764,7 +776,7 @@ class TransportDialog(tk.Toplevel):
         self.tree.bind("<<TreeviewSelect>>", self.pick)
         self.tree.bind("<Return>", lambda e: self.edit_order())
 
-        bot = ttk.LabelFrame(self, text="Места и габариты выбранного заказа (Код)", padding=6)
+        bot = ttk.LabelFrame(self, text="Места и габариты выбранного заказа (Код) — источник для ∑ Кол-во мест и Общий вес", padding=6)
         bot.pack(fill="both", expand=True, padx=10, pady=4)
         bb = ttk.Frame(bot); bb.pack(fill="x")
         ttk.Button(bb, text="Добавить место", command=self.add_item).pack(side=tk.LEFT, padx=3)
@@ -824,8 +836,13 @@ class TransportDialog(tk.Toplevel):
     def items_of(self, oid):
         return rows(self.conn, "transport_items", "order_id=?", (oid,))
 
+    def n_items(self, oid):
+        return self.conn.execute("SELECT COUNT(*) n FROM transport_items WHERE order_id=?",
+                                 (oid,)).fetchone()["n"]
+
     def reload(self):
         self.kill()
+        sync_totals(self.conn)
         for i in self.tree.get_children(): self.tree.delete(i)
         data = self.orders()
         for r in data:
@@ -864,9 +881,10 @@ class TransportDialog(tk.Toplevel):
             len(rs), fmt(tw), fmt(tl), fmt(mxw), fmt(mxh)))
         o = self.get(self._oid)
         if o:
-            self.detail.config(text="Код %s · %s → %s · отправка %s %s · %s" % (
+            self.detail.config(text="Код %s · %s → %s · отправка %s %s · %s · мест %s · вес %s кг" % (
                 o["id"], o["from_org"] or "—", o["to_org"] or "—",
-                pdate(o["ship_date"]) or "—", ptime(o["ship_time"]), o["project_name"] or "без проекта"))
+                pdate(o["ship_date"]) or "—", ptime(o["ship_time"]),
+                o["project_name"] or "без проекта", fmt(o["places"]), fmt(o["weight"])))
 
     def pick(self, e=None):
         s = self.tree.selection()
@@ -886,12 +904,16 @@ class TransportDialog(tk.Toplevel):
             self.reload()
             if self.tree.exists(str(rid)): self.tree.selection_set(str(rid))
         else:
-            self.reload_items()
+            sync_totals(self.conn, self._oid)
+            self.reload()
+            if self._oid and self.tree.exists(str(self._oid)):
+                self.tree.selection_set(str(self._oid))
 
     # ---------- Word ----------
     def make_request(self):
         if self._oid is None:
             messagebox.showwarning("Внимание", "Выберите заявку в таблице", parent=self); return
+        sync_totals(self.conn, self._oid)
         o = self.get(self._oid)
         items = self.items_of(self._oid)
         d = filedialog.askdirectory(parent=self, title="Папка для сохранения заявки")
@@ -905,9 +927,10 @@ class TransportDialog(tk.Toplevel):
             build_request_docx(path, o, items)
         except Exception as e:
             messagebox.showerror("Заявка", "Не удалось создать файл:" + NL + str(e), parent=self); return
+        self.reload()
         if messagebox.askyesno("Заявка сохранена",
-                               path + NL + NL + "Мест в заявке: %d" % len(items) + NL + NL + "Открыть файл?",
-                               parent=self):
+                               path + NL + NL + "Мест: %d · вес %s кг" % (len(items), fmt(o["weight"])) +
+                               NL + NL + "Открыть файл?", parent=self):
             try:
                 os.startfile(path)
             except Exception:
@@ -926,10 +949,17 @@ class TransportDialog(tk.Toplevel):
         if not row or not col: return
         key = cols[int(col[1:]) - 1][0]
         if key in ("id", "order_id"): return
+        rid = int(row)
+        if table == "transport_orders" and key in CALC and self.n_items(rid):
+            messagebox.showinfo("Расчётное поле",
+                                "«%s» считается из таблицы мест заявки №%s." % (
+                                    dict((k, t) for k, t, _ in OCOLS).get(key, key), rid) + NL +
+                                "Меняйте количество и вес в нижней таблице.", parent=self)
+            return
         box = tree.bbox(row, col)
         if not box: return
         x, y, w, h = box
-        self.kill(); rid = int(row)
+        self.kill()
         if table == "transport_orders":
             rec = self.get(rid)
         else:
@@ -1071,19 +1101,27 @@ class TransportDialog(tk.Toplevel):
         if self._oid is None:
             messagebox.showwarning("Внимание", "Выберите заявку", parent=self); return
         self.conn.execute("INSERT INTO transport_items (order_id,name) VALUES (?,?)", (self._oid, "Место"))
-        self.conn.commit(); self.reload_items()
+        self.conn.commit()
+        sync_totals(self.conn, self._oid)
+        self.reload()
+        if self.tree.exists(str(self._oid)): self.tree.selection_set(str(self._oid))
 
     def del_item(self):
         s = self.itree.selection()
         if s and messagebox.askyesno("Удалить", "Удалить место?", parent=self):
             self.conn.execute("DELETE FROM transport_items WHERE id=?", (int(s[0]),))
-            self.conn.commit(); self.reload_items()
+            self.conn.commit()
+            sync_totals(self.conn, self._oid)
+            self.reload()
+            if self._oid and self.tree.exists(str(self._oid)): self.tree.selection_set(str(self._oid))
 
     # ---------- карточка ----------
     def edit_order(self):
         if self._oid is None:
             messagebox.showwarning("Внимание", "Выберите заявку", parent=self); return
+        sync_totals(self.conn, self._oid)
         r = self.get(self._oid)
+        has = self.n_items(self._oid) > 0
         win = tk.Toplevel(self); win.title("Заявка №%s — все поля" % r["id"])
         win.geometry("920x780"); win.transient(self)
         nb = ttk.Notebook(win); nb.pack(fill="both", expand=True, padx=10, pady=8)
@@ -1094,6 +1132,10 @@ class TransportDialog(tk.Toplevel):
             for i, k in enumerate(keys):
                 lab = next((t for kk, t, _ in OCOLS if kk == k), k)
                 ttk.Label(f, text=lab + ":").grid(row=i, column=0, sticky="w", pady=3)
+                if k in CALC and has:
+                    ttk.Label(f, text=fmt(r.get(k)) + "   (из таблицы мест)",
+                              foreground="#0a58ca").grid(row=i, column=1, columnspan=3, sticky="w", pady=2)
+                    continue
                 if k in DIR_OF or k.endswith("_addr") or k.endswith("_contact"):
                     if k in DIR_OF:
                         td = DIR_OF[k][0]
@@ -1151,6 +1193,7 @@ class TransportDialog(tk.Toplevel):
                 k + "=?" for k in vals), list(vals.values()) + [self._oid])
             self.conn.commit()
             remember(self.conn, self.get(self._oid))
+            sync_totals(self.conn, self._oid)
             win.destroy(); self.reload()
 
         b = ttk.Frame(win, padding=(10, 0, 10, 10)); b.pack(fill="x")
@@ -1219,8 +1262,9 @@ class TransportDialog(tk.Toplevel):
         p = filedialog.asksaveasfilename(parent=self, defaultextension=".xlsx",
                                          initialfile="ЗАКАЗ_ТРАНСПОРТА.xlsx")
         if not p: return
+        sync_totals(self.conn)
         wb = openpyxl.Workbook(); ws = wb.active; ws.title = "ЗАКАЗ ТРАНСПОРТА"
-        ws.append([t for _, t, _ in OCOLS])
+        ws.append([t.replace(" ∑", "") for _, t, _ in OCOLS])
         for c in ws[1]: c.font = Font(bold=True)
         for r in self.orders():
             row = []
