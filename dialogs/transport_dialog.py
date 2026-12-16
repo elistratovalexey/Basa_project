@@ -173,6 +173,10 @@ def ensure(conn):
     for c in ("inn", "kpp", "ogrn", "legal_address", "note"):
         if c not in oh:
             conn.execute("ALTER TABLE transport_orgs ADD COLUMN %s TEXT DEFAULT ''" % c)
+    ih = {r[1] for r in conn.execute("PRAGMA table_info(transport_items)")}
+    if "pos" not in ih:
+        conn.execute("ALTER TABLE transport_items ADD COLUMN pos INTEGER DEFAULT 0")
+        conn.commit()
     sh = {r[1] for r in conn.execute("PRAGMA table_info(transport_settings)")}
     if "dadata_token" not in sh:
         conn.execute("ALTER TABLE transport_settings ADD COLUMN dadata_token TEXT DEFAULT ''")
@@ -1105,7 +1109,8 @@ class TransportDialog(tk.Toplevel):
         return rows(self.conn, "transport_orders")
 
     def items_of(self, oid):
-        return rows(self.conn, "transport_items", "order_id=?", (oid,))
+        return [dict(r) for r in self.conn.execute(
+            "SELECT * FROM transport_items WHERE order_id=? ORDER BY pos, id", (oid,))]
 
     def n_items(self, oid):
         return self.conn.execute("SELECT COUNT(*) n FROM transport_items WHERE order_id=?",
@@ -1364,8 +1369,10 @@ class TransportDialog(tk.Toplevel):
         self.conn.execute("INSERT INTO transport_orders (id,%s) VALUES (?,%s)" % (
             ",".join(keys), ",".join("?" for _ in keys)), [n] + [r[k] for k in keys])
         for it in self.items_of(self._oid):
-            self.conn.execute("INSERT INTO transport_items (order_id,name,weight,length,width,height,note) VALUES (?,?,?,?,?,?,?)",
-                              (n, it["name"], it["weight"], it["length"], it["width"], it["height"], it["note"]))
+            self.conn.execute("INSERT INTO transport_items (order_id,name,weight,length,width,height,note,pos) "
+                              "VALUES (?,?,?,?,?,?,?,?)",
+                              (n, it["name"], it["weight"], it["length"], it["width"],
+                               it["height"], it["note"], it.get("pos", 0)))
         self.conn.commit(); self._oid = n; self.reload()
 
     def del_order(self):
@@ -1378,7 +1385,10 @@ class TransportDialog(tk.Toplevel):
     def add_item(self):
         if self._oid is None:
             messagebox.showwarning("Внимание", "Выберите заявку", parent=self); return
-        self.conn.execute("INSERT INTO transport_items (order_id,name) VALUES (?,?)", (self._oid, "Место"))
+        _p = self.conn.execute("SELECT IFNULL(MAX(pos),-1)+1 n FROM transport_items "
+                               "WHERE order_id=?", (self._oid,)).fetchone()["n"]
+        self.conn.execute("INSERT INTO transport_items (order_id,name,pos) VALUES (?,?,?)",
+                          (self._oid, "Место", _p))
         self.conn.commit(); sync_totals(self.conn, self._oid); self.reload()
         if self.tree.exists(str(self._oid)): self.tree.selection_set(str(self._oid))
 
@@ -1388,6 +1398,254 @@ class TransportDialog(tk.Toplevel):
             self.conn.execute("DELETE FROM transport_items WHERE id=?", (int(s[0]),))
             self.conn.commit(); sync_totals(self.conn, self._oid); self.reload()
             if self._oid and self.tree.exists(str(self._oid)): self.tree.selection_set(str(self._oid))
+
+    def _items_normalize(self, oid):
+        """Проставляет позиции местам, чтобы работал порядок погрузки."""
+        rs = [dict(r) for r in self.conn.execute(
+            "SELECT id,pos FROM transport_items WHERE order_id=? ORDER BY pos, id", (oid,))]
+        for i, r in enumerate(rs):
+            if r["pos"] != i:
+                self.conn.execute("UPDATE transport_items SET pos=? WHERE id=?", (i, r["id"]))
+        self.conn.commit()
+
+    def _items_tab(self, nb, win, calc_lbl, ents):
+        """Вкладка «Места»: габариты груза прямо в карточке заявки."""
+        oid = self._oid
+        self._items_normalize(oid)
+        f = ttk.Frame(nb, padding=10)
+        nb.add(f, text="  Места  ")
+
+        bar = ttk.Frame(f); bar.pack(fill="x")
+        tot = ttk.Label(bar, text="", foreground="#0a58ca", font=("Arial", 9, "bold"))
+        tot.pack(side=tk.RIGHT)
+
+        cols = [("name", "Наименование", 290), ("weight", "ВЕС кг", 78),
+                ("length", "ДЛИННА м", 86), ("width", "ШИРИНА м", 88),
+                ("height", "ВЫСОТА м", 88), ("vol", "ОБЪЁМ м³", 84),
+                ("note", "Примечание", 175)]
+        EDITK = {"name", "weight", "length", "width", "height", "note"}
+        NUMK = {"weight", "length", "width", "height"}
+
+        wrap = ttk.Frame(f); wrap.pack(fill="both", expand=True, pady=(6, 0))
+        tv = ttk.Treeview(wrap, columns=[k for k, _, _ in cols], show="headings",
+                          height=9, style="Tr.Treeview")
+        for k, lab, w in cols:
+            tv.heading(k, text=lab)
+            tv.column(k, width=w, anchor="w" if k in ("name", "note") else "e")
+        vs = ttk.Scrollbar(wrap, orient=tk.VERTICAL, command=tv.yview)
+        hs = ttk.Scrollbar(wrap, orient=tk.HORIZONTAL, command=tv.xview)
+        tv.configure(yscroll=vs.set, xscroll=hs.set)
+        tv.grid(row=0, column=0, sticky="nsew")
+        vs.grid(row=0, column=1, sticky="ns")
+        hs.grid(row=1, column=0, sticky="ew")
+        wrap.grid_rowconfigure(0, weight=1); wrap.grid_columnconfigure(0, weight=1)
+        tv.tag_configure("heavy", background="#fff8e1")
+
+        frm = ttk.LabelFrame(f, text="Выбранное место · двойной клик по ячейке таблицы — быстрая правка", padding=8)
+        frm.pack(fill="x", pady=(8, 0))
+        e = {}
+        ttk.Label(frm, text="Наименование:").grid(row=0, column=0, sticky="w", pady=2)
+        e["name"] = ttk.Entry(frm, width=64)
+        e["name"].grid(row=0, column=1, columnspan=5, sticky="ew", pady=2)
+        for i, (k, lab) in enumerate((("weight", "ВЕС кг"), ("length", "ДЛИННА м"),
+                                      ("width", "ШИРИНА м"), ("height", "ВЫСОТА м"))):
+            ttk.Label(frm, text=lab + ":").grid(row=1, column=i * 2 if i < 2 else (i - 2) * 2,
+                                                sticky="w" if i < 2 else "w")
+        ttk.Label(frm, text="ВЕС кг:").grid(row=1, column=0, sticky="w", pady=2)
+        e["weight"] = ttk.Entry(frm, width=10); e["weight"].grid(row=1, column=1, sticky="w")
+        ttk.Label(frm, text="ДЛИННА м:").grid(row=1, column=2, sticky="e", padx=(10, 4))
+        e["length"] = ttk.Entry(frm, width=10); e["length"].grid(row=1, column=3, sticky="w")
+        ttk.Label(frm, text="ШИРИНА м:").grid(row=1, column=4, sticky="e", padx=(10, 4))
+        e["width"] = ttk.Entry(frm, width=10); e["width"].grid(row=1, column=5, sticky="w")
+        ttk.Label(frm, text="ВЫСОТА м:").grid(row=2, column=0, sticky="w", pady=2)
+        e["height"] = ttk.Entry(frm, width=10); e["height"].grid(row=2, column=1, sticky="w")
+        ttk.Label(frm, text="Примечание:").grid(row=2, column=2, sticky="e", padx=(10, 4))
+        e["note"] = ttk.Entry(frm, width=44); e["note"].grid(row=2, column=3, columnspan=3, sticky="ew")
+        vol_lbl = ttk.Label(frm, text="", foreground="#666666")
+        vol_lbl.grid(row=3, column=0, columnspan=4, sticky="w", pady=(4, 0))
+        ttk.Button(frm, text="Сохранить место", command=lambda: save_form()).grid(
+            row=3, column=4, columnspan=2, sticky="e", pady=(4, 0))
+        frm.grid_columnconfigure(1, weight=1)
+        frm.grid_columnconfigure(5, weight=1)
+
+        state = {"sel": None, "ed": None}
+
+        def items():
+            return [dict(r) for r in self.conn.execute(
+                "SELECT * FROM transport_items WHERE order_id=? ORDER BY pos, id", (oid,))]
+
+        def kill_ed():
+            if state["ed"] is not None:
+                try: state["ed"].destroy()
+                except Exception: pass
+                state["ed"] = None
+
+        def volume_preview(ev=None):
+            v = num(e["length"].get()) * num(e["width"].get()) * num(e["height"].get())
+            vol_lbl.config(text="Объём места: %s м³ · вес %s кг" % (fmtc(v), fmt(num(e["weight"].get()))))
+
+        for k in ("weight", "length", "width", "height"):
+            e[k].bind("<KeyRelease>", volume_preview)
+
+        def refresh(keep=None):
+            kill_ed()
+            sync_totals(self.conn, oid)
+            for i in tv.get_children(): tv.delete(i)
+            rs = items()
+            tw = tvv = tl = mw = mh = 0.0
+            for r in rs:
+                v = num(r["length"]) * num(r["width"]) * num(r["height"])
+                tv.insert("", tk.END, iid=str(r["id"]),
+                          values=(r["name"], fmt(r["weight"]), fmt(r["length"]),
+                                  fmt(r["width"]), fmt(r["height"]), fmtc(v), r["note"] or ""),
+                          tags=("heavy",) if num(r["weight"]) >= 1000 else ())
+                tw += num(r["weight"]); tvv += v; tl += num(r["length"])
+                mw = max(mw, num(r["width"])); mh = max(mh, num(r["height"]))
+            tot.config(text="мест: %d · вес %s кг · объём %s м³ · сумма длин %s м · макс Ш×В %s×%s" % (
+                len(rs), fmt(tw), fmtc(tvv), fmt(tl), fmt(mw), fmt(mh)))
+            o = self.get(oid)
+            if o:
+                for k in ("places", "weight"):
+                    if k in calc_lbl:
+                        calc_lbl[k].config(text=fmt(o[k]) + "   (из таблицы мест)")
+                    elif k in ents:
+                        w = ents[k]; w.delete(0, tk.END); w.insert(0, fmt(o[k]))
+            sel = keep if (keep and tv.exists(str(keep))) else (
+                tv.get_children()[0] if tv.get_children() else None)
+            if sel:
+                tv.selection_set(sel); tv.see(sel); fill(sel)
+            else:
+                state["sel"] = None
+                for k in e:
+                    e[k].delete(0, tk.END)
+                vol_lbl.config(text="Мест нет — нажмите «Добавить»")
+            self.reload()
+            if self.tree.exists(str(oid)):
+                self.tree.selection_set(str(oid))
+
+        def fill(iid):
+            r = self.conn.execute("SELECT * FROM transport_items WHERE id=?", (int(iid),)).fetchone()
+            if not r: return
+            state["sel"] = int(iid)
+            d = dict(r)
+            for k in e:
+                e[k].delete(0, tk.END)
+                e[k].insert(0, fmt(d[k]) if k in NUMK else (d.get(k) or ""))
+            volume_preview()
+
+        def on_sel(ev=None):
+            sl = tv.selection()
+            if sl: fill(sl[0])
+
+        def next_pos():
+            r = self.conn.execute("SELECT IFNULL(MAX(pos),-1)+1 n FROM transport_items WHERE order_id=?",
+                                  (oid,)).fetchone()
+            return r["n"]
+
+        def add():
+            cur = self.conn.execute(
+                "INSERT INTO transport_items (order_id,name,pos) VALUES (?,?,?)",
+                (oid, "Место", next_pos()))
+            self.conn.commit()
+            refresh(cur.lastrowid)
+            e["name"].focus_set(); e["name"].select_range(0, tk.END)
+
+        def dup():
+            if state["sel"] is None:
+                messagebox.showwarning("Внимание", "Выберите место", parent=win); return
+            d = dict(self.conn.execute("SELECT * FROM transport_items WHERE id=?",
+                                       (state["sel"],)).fetchone())
+            cur = self.conn.execute(
+                "INSERT INTO transport_items (order_id,name,weight,length,width,height,note,pos) "
+                "VALUES (?,?,?,?,?,?,?,?)",
+                (oid, d["name"], d["weight"], d["length"], d["width"], d["height"],
+                 d["note"], next_pos()))
+            self.conn.commit()
+            refresh(cur.lastrowid)
+
+        def dele():
+            if state["sel"] is None:
+                messagebox.showwarning("Внимание", "Выберите место", parent=win); return
+            if messagebox.askyesno("Удалить", "Удалить выбранное место?", parent=win):
+                self.conn.execute("DELETE FROM transport_items WHERE id=?", (state["sel"],))
+                self.conn.commit()
+                self._items_normalize(oid)
+                refresh()
+
+        def clear():
+            if not items(): return
+            if messagebox.askyesno("Очистить", "Удалить ВСЕ места заявки №%s?" % oid, parent=win):
+                self.conn.execute("DELETE FROM transport_items WHERE order_id=?", (oid,))
+                self.conn.commit()
+                refresh()
+
+        def move(delta):
+            rs = items()
+            ids = [r["id"] for r in rs]
+            if state["sel"] is None or state["sel"] not in ids:
+                messagebox.showwarning("Внимание", "Выберите место", parent=win); return
+            i = ids.index(state["sel"]); j = i + delta
+            if j < 0 or j >= len(ids): return
+            ids[i], ids[j] = ids[j], ids[i]
+            for k, rid in enumerate(ids):
+                self.conn.execute("UPDATE transport_items SET pos=? WHERE id=?", (k, rid))
+            self.conn.commit()
+            refresh(state["sel"])
+
+        def save_form():
+            if state["sel"] is None:
+                messagebox.showwarning("Внимание", "Выберите место или нажмите «Добавить»", parent=win)
+                return
+            vals = {"name": e["name"].get().strip() or "Место",
+                    "note": e["note"].get().strip()}
+            for k in NUMK:
+                vals[k] = num(e[k].get())
+            self.conn.execute("UPDATE transport_items SET %s WHERE id=?" % ",".join(
+                k + "=?" for k in vals), list(vals.values()) + [state["sel"]])
+            self.conn.commit()
+            refresh(state["sel"])
+
+        def cell_edit(ev):
+            if tv.identify_region(ev.x, ev.y) != "cell": return
+            row = tv.identify_row(ev.y); col = tv.identify_column(ev.x)
+            if not row or not col: return
+            key = cols[int(col[1:]) - 1][0]
+            if key not in EDITK: return
+            box = tv.bbox(row, col)
+            if not box: return
+            x, y, w, h = box
+            kill_ed()
+            rid = int(row)
+            d = dict(self.conn.execute("SELECT * FROM transport_items WHERE id=?", (rid,)).fetchone())
+            ent = ttk.Entry(tv)
+            ent.insert(0, fmt(d[key]) if key in NUMK else (d.get(key) or ""))
+            ent.select_range(0, tk.END)
+            ent.place(x=x, y=y, width=w, height=h); ent.focus_set()
+
+            def commit(e2=None):
+                v = ent.get().strip()
+                val = num(v) if key in NUMK else v
+                kill_ed()
+                self.conn.execute("UPDATE transport_items SET %s=? WHERE id=?" % key, (val, rid))
+                self.conn.commit()
+                refresh(rid)
+
+            ent.bind("<Return>", commit); ent.bind("<Tab>", commit)
+            ent.bind("<KP_Enter>", commit)
+            ent.bind("<Escape>", lambda e2: kill_ed())
+            ent.bind("<FocusOut>", commit)
+            state["ed"] = ent
+
+        for t, c, wd in (("Добавить", add, 10), ("Дублировать", dup, 12),
+                         ("Удалить", dele, 9), ("▲", lambda: move(-1), 3),
+                         ("▼", lambda: move(1), 3), ("Очистить всё", clear, 13)):
+            ttk.Button(bar, text=t, command=c, width=wd).pack(side=tk.LEFT, padx=2)
+        ttk.Label(bar, text="порядок = порядок погрузки", foreground="#666666").pack(side=tk.LEFT, padx=8)
+
+        tv.bind("<<TreeviewSelect>>", on_sel)
+        tv.bind("<Double-1>", cell_edit)
+        tv.bind("<Delete>", lambda ev: dele())
+        refresh()
 
     def edit_order(self):
         if self._oid is None:
@@ -1399,6 +1657,7 @@ class TransportDialog(tk.Toplevel):
         win.geometry("940x790"); win.transient(self)
         nb = ttk.Notebook(win); nb.pack(fill="both", expand=True, padx=10, pady=8)
         ents = {}
+        calc_lbl = {}
 
         def block(title, keys):
             f = ttk.Frame(nb, padding=12); nb.add(f, text="  " + title + "  ")
@@ -1406,8 +1665,10 @@ class TransportDialog(tk.Toplevel):
                 lab = next((t for kk, t, _ in OCOLS if kk == k), k)
                 ttk.Label(f, text=lab + ":").grid(row=i, column=0, sticky="w", pady=3)
                 if k in CALC and has:
-                    ttk.Label(f, text=fmt(r.get(k)) + "   (из таблицы мест)",
-                              foreground="#0a58ca").grid(row=i, column=1, columnspan=3, sticky="w", pady=2)
+                    _cl = ttk.Label(f, text=fmt(r.get(k)) + "   (из таблицы мест)",
+                                    foreground="#0a58ca")
+                    _cl.grid(row=i, column=1, columnspan=3, sticky="w", pady=2)
+                    calc_lbl[k] = _cl
                     continue
                 if k in DIR_OF or k.endswith("_addr") or k.endswith("_contact"):
                     if k in DIR_OF:
@@ -1453,6 +1714,7 @@ class TransportDialog(tk.Toplevel):
 
         block("Основное", ["order_date", "payer", "ship_date", "ship_time", "send_type", "delivery",
                            "places", "weight", "packing", "truck_type", "project_name"])
+        self._items_tab(nb, win, calc_lbl, ents)
         block("ОТКУДА", ["from_org", "from_addr", "from_contact", "from_phone"])
         block("КУДА", ["to_org", "to_addr", "to_contact", "to_phone"])
         block("Водитель и авто", ["driver", "driver_phone", "driver_passport", "driver_license",
