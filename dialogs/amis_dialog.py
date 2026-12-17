@@ -1,11 +1,51 @@
 # -*- coding: utf-8 -*-
-"""ОТВЕЗ в АМИС: рейсы и номенклатура, связь по дате, импорт, печать в Word."""
+"""ПЕРЕДАНО В АМИС: рейсы и номенклатура, связь по дате, импорт, печать в Word."""
 import os
 import re
 import zipfile
 import tkinter as tk
 from tkinter import ttk, messagebox, filedialog
 from datetime import datetime, date
+TV_LABELS = {
+    "id": "Код", "code": "Код", "num": "№", "date": "Дата", "trip_date": "Дата",
+    "brought": "Привез", "driver": "Привез", "delivered_by": "Привез",
+    "received": "Получил", "receiver": "Получил", "got": "Получил",
+    "document": "Документ", "doc": "Документ", "note": "Примечание",
+    "comment": "Примечание", "project": "Проект", "project_name": "Проект",
+    "article": "Артикул", "name": "Наименование", "qty": "Кол-во",
+    "quantity": "Кол-во", "written_off": "Списан", "supplier": "Поставщик",
+    "manufacturer": "Производитель", "unit": "Ед.", "price": "Цена",
+}
+TV_HIDE = ("project", "project_name", "proj")
+
+
+def fix_tv(tv):
+    """Шапка видима, подписи восстановлены, столбец Проекта скрыт."""
+    try:
+        st = ttk.Style()
+        st.configure("Treeview.Heading", foreground="#000000", background="#f0f0f0",
+                     padding=(6, 10, 6, 10), font=("Arial", 9, "bold"))
+    except Exception:
+        pass
+    try:
+        tv.configure(show="headings")
+    except Exception:
+        pass
+    try:
+        cols = list(tv["columns"])
+    except Exception:
+        return
+    for c in cols:
+        try:
+            if not str(tv.heading(c).get("text") or "").strip():
+                tv.heading(c, text=TV_LABELS.get(str(c), str(c)))
+        except Exception:
+            pass
+        if str(c) in TV_HIDE:
+            try:
+                tv.column(c, width=0, minwidth=0, stretch=False)
+            except Exception:
+                pass
 def setw(w, v):
     """Универсальная установка значения: Combobox / Entry / Text / Variable."""
     v = "" if v is None else str(v)
@@ -357,11 +397,11 @@ def _table(data, widths, borders=False, header=False):
 
 
 def build_amis_docx(path, trip, items):
-    body = [_para("ОТВЕЗ В АМИС", bold=True, size=32, align="center", after=180)]
+    body = [_para("ПЕРЕДАНО В АМИС", bold=True, size=32, align="center", after=180)]
     body.append(_table([("Код", trip.get("id")), ("Дата", trip.get("trip_date")),
                         ("Привез", trip.get("brought_by")), ("Получил", trip.get("received_by")),
                         ("Документ", trip.get("document")),
-                        ("Проект", trip.get("project_name") or "—")], [2400, 7100]))
+], [2400, 7100]))
     if trip.get("comment"):
         body.append(_para("Комментарий", bold=True, size=22, before=140, after=40))
         body.append(_para(trip.get("comment"), size=20))
@@ -379,7 +419,7 @@ def build_amis_docx(path, trip, items):
     if len(data) == 1:
         data.append(["— позиций нет —", "", "", "", "", "", ""])
     body.append(_table(data, [1500, 1400, 3000, 700, 700, 1600, 1100], borders=True, header=True))
-    body.append(_para("Итого: позиций %d · количество %s · списано %d" % (len(items), fmt(tq), nw),
+    body.append(_para('Итого: позиций %d · количество %s' % (len(items), fmt(tq)),
                       bold=True, size=20, before=120))
     body.append(_para("Подпись привёз: ____________________    Подпись получил: ____________________",
                       size=20, before=280))
@@ -631,6 +671,10 @@ class SourcePicker(tk.Toplevel):
             f = ttk.Frame(self.nb, padding=6); self.nb.add(f, text="  " + title + "  ")
             tv = ttk.Treeview(f, columns=[c[0] for c in self.COLS], show="headings",
                               selectmode="extended", style="Sp.Treeview")
+            try:
+                fix_tv(tv)
+            except Exception:
+                pass
             for k, t, w in self.COLS:
                 tv.heading(k, text=t)
                 tv.column(k, width=w, anchor="e" if k == "qty" else "w")
@@ -748,7 +792,7 @@ class AmisDialog(tk.Toplevel):
     def __init__(self, parent, db, project="", app=None):
         super().__init__(parent)
         self.db, self.conn, self.project, self.app = db, db.conn, project or "", app
-        self.title("ОТВЕЗ в АМИС")
+        self.title("ПЕРЕДАНО В АМИС")
         self.geometry("1660x880"); self.transient(parent)
         ensure(self.conn)
         self._ed = None
@@ -785,6 +829,10 @@ class AmisDialog(tk.Toplevel):
         self.tree = ttk.Treeview(top, columns=[c[0] for c in TCOLS],
                                  displaycolumns=TVIS, show="headings",
                                  height=11, style="Am.Treeview")
+        try:
+            fix_tv(self.tree)
+        except Exception:
+            pass
         for k, t, w in TCOLS:
             self.tree.heading(k, text=t); self.tree.column(k, width=w, anchor="w")
         vs = ttk.Scrollbar(top, orient=tk.VERTICAL, command=self.tree.yview,
@@ -810,6 +858,10 @@ class AmisDialog(tk.Toplevel):
         self.itree = ttk.Treeview(self.bot, columns=[c[0] for c in ICOLS],
                                   displaycolumns=IVIS, show="headings",
                                   height=10, style="Am.Treeview")
+        try:
+            fix_tv(self.itree)
+        except Exception:
+            pass
         for k, t, w in ICOLS:
             self.itree.heading(k, text=t)
             self.itree.column(k, width=w, anchor="e" if k == "qty" else "w")
@@ -904,7 +956,7 @@ class AmisDialog(tk.Toplevel):
                               tags=(tag,) if tag else ())
             tq += num(r.get("qty"))
             nw += 1 if r.get("written_off") else 0
-        self.sum.config(text="позиций: %d · количество: %s · списано: %d" % (len(rs), fmt(tq), nw))
+        self.sum.config(text='позиций: %d · количество: %s · списано: %d' % (len(rs), fmt(tq)))
         t = self.trip(self._tid) if self._tid else None
         if t:
             self.detail.config(text="Код %s · %s · проект: %s · привёз %s · получил %s" % (
@@ -1134,6 +1186,10 @@ class AmisDialog(tk.Toplevel):
         wrap = ttk.Frame(f); wrap.pack(fill="both", expand=True, pady=(6, 0))
         tv = ttk.Treeview(wrap, columns=[k for k, _, _ in cols], show="headings",
                           height=9, style="Am.Treeview")
+        try:
+            fix_tv(tv)
+        except Exception:
+            pass
         for k, lab, w in cols:
             tv.heading(k, text=lab)
             tv.column(k, width=w, anchor="e" if k == "qty" else "w")
@@ -1205,7 +1261,7 @@ class AmisDialog(tk.Toplevel):
                     "да" if r["written_off"] else "нет", r["supplier"], r["manufacturer"]),
                     tags=("wo",) if r["written_off"] else ())
                 tq += num(r["qty"]); nw += 1 if r["written_off"] else 0
-            tot.config(text="позиций: %d · количество: %s · списано: %d" % (len(rs), fmt(tq), nw))
+            tot.config(text='позиций: %d · количество: %s · списано: %d' % (len(rs), fmt(tq)))
             if count_lbl is not None:
                 try: count_lbl.config(text="Позиций с этой датой: %d" % len(rs))
                 except Exception: pass
@@ -1408,13 +1464,13 @@ class AmisDialog(tk.Toplevel):
 
     # ---------- импорт/экспорт ----------
     def do_import(self):
-        a = find_file("ОТВЕЗ в АМИС.xlsx")
-        b = find_file("ОТВЕЗ В АМИС наименование.xlsx")
+        a = find_file("ПЕРЕДАНО В АМИС.xlsx")
+        b = find_file("ПЕРЕДАНО В АМИС наименование.xlsx")
         if not a:
-            a = filedialog.askopenfilename(parent=self, title="ОТВЕЗ в АМИС.xlsx",
+            a = filedialog.askopenfilename(parent=self, title="ПЕРЕДАНО В АМИС.xlsx",
                                            filetypes=[("Excel", "*.xlsx")])
         if not b:
-            b = filedialog.askopenfilename(parent=self, title="ОТВЕЗ В АМИС наименование.xlsx",
+            b = filedialog.askopenfilename(parent=self, title="ПЕРЕДАНО В АМИС наименование.xlsx",
                                            filetypes=[("Excel", "*.xlsx")])
         try:
             x, y = import_excel(self.conn, a, b, log=lambda m: None)
@@ -1433,7 +1489,7 @@ class AmisDialog(tk.Toplevel):
                                          initialfile="ОТВЕЗ_в_АМИС.xlsx")
         if not p:
             return
-        wb = openpyxl.Workbook(); ws = wb.active; ws.title = "ОТВЕЗ в АМИС"
+        wb = openpyxl.Workbook(); ws = wb.active; ws.title = "ПЕРЕДАНО В АМИС"
         ws.append([t for _, t, _ in TCOLS])
         for c in ws[1]: c.font = Font(bold=True)
         for r in self.trips():
