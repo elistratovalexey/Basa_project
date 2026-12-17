@@ -6,6 +6,42 @@ import zipfile
 import tkinter as tk
 from tkinter import ttk, messagebox, filedialog
 from datetime import datetime, date
+def setw(w, v):
+    """Универсальная установка значения: Combobox / Entry / Text / Variable."""
+    v = "" if v is None else str(v)
+    if hasattr(w, "set"):
+        try:
+            w.set(v)
+            return
+        except Exception:
+            pass
+    try:
+        cls = w.winfo_class()
+    except Exception:
+        cls = ""
+    st = ""
+    try:
+        st = str(w.cget("state"))
+    except Exception:
+        pass
+    if st in ("readonly", "disabled"):
+        try:
+            w.configure(state="normal")
+        except Exception:
+            pass
+    try:
+        if cls == "Text":
+            w.delete("1.0", "end")
+            w.insert("1.0", v)
+        else:
+            w.delete(0, "end")
+            w.insert(0, v)
+    finally:
+        if st in ("readonly", "disabled"):
+            try:
+                w.configure(state=st)
+            except Exception:
+                pass
 
 NL = chr(10)
 DFMT = "%d-%m-%y"
@@ -90,9 +126,9 @@ SCHEMA = [
         source TEXT DEFAULT '', source_id INTEGER DEFAULT 0, updated_at TEXT DEFAULT ''"""),
 ]
 
-TCOLS = [("id", "Код", 55), ("trip_date", "Дата", 92), ("brought_by", "Привез", 245),
-         ("received_by", "Получил", 235), ("document", "Документ", 185),
-         ("comment", "Комментарий", 560)]
+TCOLS = [("id", "Код", 55), ("trip_date", "Дата", 92), ("project_name", "Проект", 190),
+         ("brought_by", "Привез", 235), ("received_by", "Получил", 225),
+         ("document", "Документ", 175), ("comment", "Комментарий", 520)]
 ICOLS = [("id", "Код", 55), ("trip_date", "Дата", 88), ("project_name", "Проект", 195),
          ("article", "Артикул", 180), ("name", "Наименование", 430),
          ("qty", "Кол-во", 80), ("written_off", "Списан", 78),
@@ -131,16 +167,60 @@ def rows(conn, table, where="", args=(), order="id"):
     return [dict(r) for r in conn.execute(sql + " ORDER BY " + order, args)]
 
 
-def distinct(conn, table, col):
-    if not cols_of(conn, table):
+def distinct(conn, table, col, *alts):
+    """Значения колонки. Нет таблицы/колонки — пустой список, без исключения."""
+    cols = cols_of(conn, table)
+    if not cols:
+        return []
+    low = {c.lower(): c for c in cols}
+    real = None
+    for c in (col,) + alts:
+        if c.lower() in low:
+            real = low[c.lower()]
+            break
+    if real is None:
+        for c in cols:
+            if c.lower() in ("name", "title", "nomenclature", "project_name",
+                             "supplier_name", "manufacturer_name", "value"):
+                real = c
+                break
+    if real is None:
         return []
     out = []
-    for r in conn.execute("SELECT DISTINCT %s v FROM %s WHERE %s IS NOT NULL AND %s!='' ORDER BY v" %
-                          (col, table, col, col)):
-        v = (r["v"] or "").strip()
-        if v and v not in out:
-            out.append(v)
+    try:
+        sql = ('SELECT DISTINCT "%s" AS v FROM "%s" WHERE "%s" IS NOT NULL '
+               'AND "%s" != \'\' ORDER BY 1' % (real, table, real, real))
+        for r in conn.execute(sql):
+            v = (r["v"] or "").strip()
+            if v and v not in out:
+                out.append(v)
+    except Exception:
+        return []
     return out
+
+
+def add_dir_value(conn, key, value):
+    """Добавляет значение в справочник, подстраиваясь под имя колонки."""
+    table = {"supplier": "suppliers", "manufacturer": "manufacturers",
+             "project_name": "projects"}.get(key)
+    if not table or not value:
+        return False
+    cols = cols_of(conn, table)
+    if not cols:
+        return False
+    col = None
+    for c in ("name", "project_name", "title", "supplier_name", "manufacturer_name"):
+        if c in cols:
+            col = c
+            break
+    if col is None:
+        return False
+    try:
+        conn.execute('INSERT OR IGNORE INTO "%s" ("%s") VALUES (?)' % (table, col), (value,))
+        conn.commit()
+        return True
+    except Exception:
+        return False
 
 
 def find_file(name):
@@ -674,8 +754,21 @@ class AmisDialog(tk.Toplevel):
         self._ed = None
         self._tid = None
         st = ttk.Style(self)
-        st.configure("Am.Treeview", rowheight=26)
-        st.configure("Am.Treeview.Heading", padding=(6, 8, 6, 8), font=("Arial", 9, "bold"))
+        st.configure("Am.Treeview", rowheight=27, background="#ffffff",
+                     fieldbackground="#ffffff", foreground="#12222f", borderwidth=0)
+        st.configure("Am.Treeview.Heading", padding=(6, 9, 6, 9), font=("Arial", 9, "bold"),
+                     background="#0f2233", foreground="#ffffff", relief="flat")
+        st.map("Am.Treeview.Heading", background=[("active", "#1b3b55")])
+        st.map("Am.Treeview", background=[("selected", "#0a6ed1")],
+               foreground=[("selected", "#ffffff")])
+        st.configure("Am.Vertical.TScrollbar", troughcolor="#e6edf3",
+                     background="#8fa6b8", bordercolor="#e6edf3",
+                     arrowcolor="#0f2233", width=13)
+        st.map("Am.Vertical.TScrollbar", background=[("active", "#0a6ed1")])
+        st.configure("Am.Horizontal.TScrollbar", troughcolor="#e6edf3",
+                     background="#8fa6b8", bordercolor="#e6edf3",
+                     arrowcolor="#0f2233", width=13)
+        st.map("Am.Horizontal.TScrollbar", background=[("active", "#0a6ed1")])
 
         bar = ttk.Frame(self, padding=(10, 8)); bar.pack(fill="x")
         for t, c in (("Добавить рейс", self.add_trip), ("Редактировать", self.edit_trip),
@@ -687,15 +780,17 @@ class AmisDialog(tk.Toplevel):
             ttk.Button(bar, text=t, command=c).pack(side=tk.LEFT, padx=2)
         self.lbl = ttk.Label(bar, text="", foreground="#0a58ca"); self.lbl.pack(side=tk.RIGHT)
 
-        top = ttk.LabelFrame(self, text="Рейсы · двойной клик по ячейке — правка · даты дд-мм-гг", padding=6)
+        top = ttk.LabelFrame(self, text="Рейсы · двойной клик по ячейке — правка · даты дд-мм-гг · жёлтая строка — проект не указан", padding=6)
         top.pack(fill="both", expand=True, padx=10, pady=4)
         self.tree = ttk.Treeview(top, columns=[c[0] for c in TCOLS],
                                  displaycolumns=TVIS, show="headings",
                                  height=11, style="Am.Treeview")
         for k, t, w in TCOLS:
             self.tree.heading(k, text=t); self.tree.column(k, width=w, anchor="w")
-        vs = ttk.Scrollbar(top, orient=tk.VERTICAL, command=self.tree.yview)
-        hs = ttk.Scrollbar(top, orient=tk.HORIZONTAL, command=self.tree.xview)
+        vs = ttk.Scrollbar(top, orient=tk.VERTICAL, command=self.tree.yview,
+                           style="Am.Vertical.TScrollbar")
+        hs = ttk.Scrollbar(top, orient=tk.HORIZONTAL, command=self.tree.xview,
+                           style="Am.Horizontal.TScrollbar")
         self.tree.configure(yscroll=vs.set, xscroll=hs.set)
         self.tree.grid(row=0, column=0, sticky="nsew")
         vs.grid(row=0, column=1, sticky="ns"); hs.grid(row=1, column=0, sticky="ew")
@@ -718,13 +813,18 @@ class AmisDialog(tk.Toplevel):
         for k, t, w in ICOLS:
             self.itree.heading(k, text=t)
             self.itree.column(k, width=w, anchor="e" if k == "qty" else "w")
-        vs2 = ttk.Scrollbar(self.bot, orient=tk.VERTICAL, command=self.itree.yview)
-        hs2 = ttk.Scrollbar(self.bot, orient=tk.HORIZONTAL, command=self.itree.xview)
+        vs2 = ttk.Scrollbar(self.bot, orient=tk.VERTICAL, command=self.itree.yview,
+                            style="Am.Vertical.TScrollbar")
+        hs2 = ttk.Scrollbar(self.bot, orient=tk.HORIZONTAL, command=self.itree.xview,
+                            style="Am.Horizontal.TScrollbar")
         self.itree.configure(yscroll=vs2.set, xscroll=hs2.set)
         self.itree.grid(row=1, column=0, sticky="nsew")
         vs2.grid(row=1, column=1, sticky="ns"); hs2.grid(row=2, column=0, sticky="ew")
         self.bot.grid_rowconfigure(1, weight=1); self.bot.grid_columnconfigure(0, weight=1)
         self.itree.tag_configure("wo", background="#e8f0fe")
+        self.itree.tag_configure("odd", background="#f7fafc")
+        self.tree.tag_configure("odd", background="#f7fafc")
+        self.tree.tag_configure("noproj", background="#fff6e5")
         self.itree.bind("<Double-1>", lambda e: self.cell(self.itree, IVIS, "amis_items", IEDIT, e))
 
         foot = ttk.Frame(self, padding=(10, 2, 10, 8)); foot.pack(fill="x")
@@ -759,10 +859,17 @@ class AmisDialog(tk.Toplevel):
         for i in self.tree.get_children():
             self.tree.delete(i)
         data = self.trips()
-        for r in data:
-            self.tree.insert("", tk.END, iid=str(r["id"]), values=[
-                r["id"], pdate(r["trip_date"]), r["brought_by"], r["received_by"],
-                r["document"], r["comment"]])
+        for n, r in enumerate(data):
+            vals = []
+            for k, _, _ in TCOLS:
+                v = r.get(k, "")
+                vals.append(pdate(v) if k == "trip_date" else ("" if v is None else v))
+            if not str(r.get("project_name") or "").strip():
+                tag = "noproj"
+            else:
+                tag = "odd" if n % 2 else ""
+            self.tree.insert("", tk.END, iid=str(r["id"]), values=vals,
+                             tags=(tag,) if tag else ())
         self.lbl.config(text="рейсов: %d · позиций: %d" % (
             len(data), self.conn.execute("SELECT COUNT(*) c FROM amis_items").fetchone()["c"]))
         if self._tid and self.tree.exists(str(self._tid)):
@@ -780,19 +887,29 @@ class AmisDialog(tk.Toplevel):
         rs = self.items()
         tq = 0.0
         nw = 0
-        for r in rs:
-            self.itree.insert("", tk.END, iid=str(r["id"]), values=[
-                r["id"], pdate(r["trip_date"]), r["project_name"], r["article"], r["name"],
-                fmt(r["qty"]), "да" if r["written_off"] else "нет",
-                r["supplier"], r["manufacturer"]],
-                tags=("wo",) if r["written_off"] else ())
-            tq += num(r["qty"])
-            nw += 1 if r["written_off"] else 0
+        for n, r in enumerate(rs):
+            vals = []
+            for k, _, _ in ICOLS:
+                v = r.get(k, "")
+                if k == "trip_date":
+                    vals.append(pdate(v))
+                elif k == "qty":
+                    vals.append(fmt(v))
+                elif k == "written_off":
+                    vals.append("да" if v else "нет")
+                else:
+                    vals.append("" if v is None else v)
+            tag = "wo" if r.get("written_off") else ("odd" if n % 2 else "")
+            self.itree.insert("", tk.END, iid=str(r["id"]), values=vals,
+                              tags=(tag,) if tag else ())
+            tq += num(r.get("qty"))
+            nw += 1 if r.get("written_off") else 0
         self.sum.config(text="позиций: %d · количество: %s · списано: %d" % (len(rs), fmt(tq), nw))
         t = self.trip(self._tid) if self._tid else None
         if t:
-            self.detail.config(text="Код %s · %s · привёз %s · получил %s" % (
-                t["id"], pdate(t["trip_date"]), t["brought_by"] or "—", t["received_by"] or "—"))
+            self.detail.config(text="Код %s · %s · проект: %s · привёз %s · получил %s" % (
+                t["id"], pdate(t["trip_date"]), t.get("project_name") or "не указан",
+                t["brought_by"] or "—", t["received_by"] or "—"))
         else:
             self.detail.config(text="")
 
@@ -813,35 +930,43 @@ class AmisDialog(tk.Toplevel):
     # ---------- списки значений ----------
     def values_for(self, key):
         c = self.conn
-        if key == "project_name":
-            v = distinct(c, "projects", "name")
-            for t in ("amis_items", "amis_trips"):
-                for x in distinct(c, t, "project_name"):
-                    if x not in v:
-                        v.append(x)
-            return sorted(v, key=str.lower)
-        if key == "brought_by":
-            return sorted(set(distinct(c, "amis_trips", "brought_by") +
-                              distinct(c, "managers", "name")), key=str.lower)
-        if key == "received_by":
-            return sorted(set(distinct(c, "amis_trips", "received_by") +
-                              distinct(c, "transport_contacts", "name")), key=str.lower)
-        if key == "supplier":
-            return sorted(set(distinct(c, "amis_items", "supplier") +
-                              distinct(c, "suppliers", "name") +
-                              distinct(c, "purchase_specifications", "supplier")), key=str.lower)
-        if key == "manufacturer":
-            return sorted(set(distinct(c, "amis_items", "manufacturer") +
-                              distinct(c, "manufacturers", "name")), key=str.lower)
-        if key == "article":
-            return sorted(set(distinct(c, "amis_items", "article") +
-                              distinct(c, "orders", "article")), key=str.lower)
-        if key == "name":
-            return sorted(set(distinct(c, "amis_items", "name") +
-                              distinct(c, "nomenclature", "name")), key=str.lower)
+        try:
+            if key == "project_name":
+                v = distinct(c, "projects", "name", "project_name", "title")
+                for t in ("amis_items", "amis_trips", "orders", "tooling_items"):
+                    for x in distinct(c, t, "project_name", "project"):
+                        if x not in v:
+                            v.append(x)
+                return sorted(set(v), key=str.lower)
+            if key == "brought_by":
+                return sorted(set(distinct(c, "amis_trips", "brought_by") +
+                                  distinct(c, "managers", "name", "fio", "full_name") +
+                                  distinct(c, "transport_contacts", "name", "fio")), key=str.lower)
+            if key == "received_by":
+                return sorted(set(distinct(c, "amis_trips", "received_by") +
+                                  distinct(c, "transport_contacts", "name", "fio") +
+                                  distinct(c, "managers", "name", "fio", "full_name")), key=str.lower)
+            if key == "document":
+                return sorted(set(distinct(c, "amis_trips", "document")), key=str.lower)
+            if key == "supplier":
+                return sorted(set(distinct(c, "amis_items", "supplier") +
+                                  distinct(c, "suppliers", "name", "supplier_name", "title") +
+                                  distinct(c, "purchase_specifications", "supplier")), key=str.lower)
+            if key == "manufacturer":
+                return sorted(set(distinct(c, "amis_items", "manufacturer") +
+                                  distinct(c, "manufacturers", "name", "manufacturer_name", "title") +
+                                  distinct(c, "orders", "manufacturer")), key=str.lower)
+            if key == "article":
+                return sorted(set(distinct(c, "amis_items", "article") +
+                                  distinct(c, "orders", "article", "art")), key=str.lower)
+            if key == "name":
+                return sorted(set(distinct(c, "amis_items", "name") +
+                                  distinct(c, "nomenclature", "name", "nomenclature", "title") +
+                                  distinct(c, "orders", "name", "nomenclature")), key=str.lower)
+        except Exception:
+            return []
         return []
 
-    # ---------- инлайн-правка ----------
     def kill(self):
         if self._ed is not None:
             try: self._ed.destroy()
@@ -875,7 +1000,7 @@ class AmisDialog(tk.Toplevel):
             vals = ["да", "нет"] if key == "written_off" else self.values_for(key)
             fr = ttk.Frame(tree); fr.place(x=x, y=y, width=w, height=h)
             cb = ttk.Combobox(fr, values=vals)
-            cb.set("да" if key == "written_off" and rec["written_off"] else
+            setw(cb, "да" if key == "written_off" and rec["written_off"] else
                    ("нет" if key == "written_off" else (rec.get(key) or "")))
             cb.pack(side=tk.LEFT, fill="both", expand=True)
 
@@ -883,14 +1008,7 @@ class AmisDialog(tk.Toplevel):
                 v = cb.get().strip()
                 if not v:
                     return
-                if key == "supplier":
-                    self.conn.execute("INSERT OR IGNORE INTO suppliers (name) VALUES (?)", (v,))
-                elif key == "manufacturer":
-                    self.conn.execute("INSERT OR IGNORE INTO manufacturers (name) VALUES (?)", (v,))
-                elif key == "project_name":
-                    self.conn.execute("INSERT OR IGNORE INTO projects (name) VALUES (?)", (v,))
-                try: self.conn.commit()
-                except Exception: pass
+                add_dir_value(self.conn, key, v)
                 self.kill()
                 self.upd(table, rid, key, v)
 
@@ -1072,9 +1190,9 @@ class AmisDialog(tk.Toplevel):
             for k in e:
                 w = e[k]
                 if k == "written_off":
-                    w.set("да" if d["written_off"] else "нет")
+                    setw(w, "да" if d["written_off"] else "нет")
                 else:
-                    w.set(fmt(d[k]) if k in NUMK else (d.get(k) or ""))
+                    setw(w, fmt(d[k]) if k in NUMK else (d.get(k) or ""))
 
         def refresh(keep=None):
             kill_ed()
@@ -1099,8 +1217,8 @@ class AmisDialog(tk.Toplevel):
                 state["sel"] = None
                 for k in e:
                     w = e[k]
-                    if k == "written_off": w.set("нет")
-                    else: w.set("")
+                    if k == "written_off": setw(w, "нет")
+                    else: setw(w, "")
             self.reload()
 
         def add():
@@ -1178,7 +1296,7 @@ class AmisDialog(tk.Toplevel):
             if key in CBK:
                 wdg = ttk.Combobox(tv, values=["да", "нет"] if key == "written_off"
                                    else self.values_for(key))
-                wdg.set("да" if key == "written_off" and d["written_off"] else
+                setw(wdg, "да" if key == "written_off" and d["written_off"] else
                         ("нет" if key == "written_off" else (d.get(key) or "")))
             else:
                 wdg = ttk.Entry(tv)
@@ -1232,7 +1350,7 @@ class AmisDialog(tk.Toplevel):
                 e.grid(row=i, column=1, sticky="w"); ents[k] = e
             else:
                 cb = ttk.Combobox(f, values=self.values_for(k), width=58)
-                cb.set(t.get(k) or ""); cb.grid(row=i, column=1, sticky="ew"); ents[k] = cb
+                setw(cb, t.get(k) or ""); cb.grid(row=i, column=1, sticky="ew"); ents[k] = cb
         ttk.Label(f, text="Комментарий:").grid(row=5, column=0, sticky="nw", pady=4)
         txt = tk.Text(f, height=7, width=60); txt.insert("1.0", t["comment"] or "")
         txt.grid(row=5, column=1, sticky="nsew")
