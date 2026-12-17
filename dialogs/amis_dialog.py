@@ -90,16 +90,20 @@ SCHEMA = [
         source TEXT DEFAULT '', source_id INTEGER DEFAULT 0, updated_at TEXT DEFAULT ''"""),
 ]
 
-TCOLS = [("id", "Код", 55), ("trip_date", "Дата", 88), ("brought_by", "Привез", 210),
-         ("received_by", "Получил", 200), ("document", "Документ", 150),
-         ("comment", "Комментарий", 460)]
-ICOLS = [("id", "Код", 55), ("trip_date", "Дата", 88), ("project_name", "Проект", 175),
-         ("article", "Артикул", 165), ("name", "Наименование", 380),
-         ("qty", "Кол-во", 72), ("written_off", "Списан", 70),
-         ("supplier", "Поставщик", 235), ("manufacturer", "Производитель", 140)]
+TCOLS = [("id", "Код", 55), ("trip_date", "Дата", 92), ("brought_by", "Привез", 245),
+         ("received_by", "Получил", 235), ("document", "Документ", 185),
+         ("comment", "Комментарий", 560)]
+ICOLS = [("id", "Код", 55), ("trip_date", "Дата", 88), ("project_name", "Проект", 195),
+         ("article", "Артикул", 180), ("name", "Наименование", 430),
+         ("qty", "Кол-во", 80), ("written_off", "Списан", 78),
+         ("supplier", "Поставщик", 265), ("manufacturer", "Производитель", 160)]
 TEDIT = {"trip_date", "brought_by", "received_by", "document", "comment", "project_name"}
 IEDIT = {"trip_date", "project_name", "article", "name", "qty", "written_off",
          "supplier", "manufacturer"}
+
+# Код скрыт в верхней таблице; Код и Дата — в нижней (видны в заголовке и подписи)
+TVIS = [k for k, _, _ in TCOLS if k != "id"]
+IVIS = [k for k, _, _ in ICOLS if k not in ("id", "trip_date")]
 
 
 def ensure(conn):
@@ -493,7 +497,8 @@ class AmisDialog(tk.Toplevel):
 
         top = ttk.LabelFrame(self, text="Рейсы · двойной клик по ячейке — правка · даты дд-мм-гг", padding=6)
         top.pack(fill="both", expand=True, padx=10, pady=4)
-        self.tree = ttk.Treeview(top, columns=[c[0] for c in TCOLS], show="headings",
+        self.tree = ttk.Treeview(top, columns=[c[0] for c in TCOLS],
+                                 displaycolumns=TVIS, show="headings",
                                  height=11, style="Am.Treeview")
         for k, t, w in TCOLS:
             self.tree.heading(k, text=t); self.tree.column(k, width=w, anchor="w")
@@ -503,7 +508,7 @@ class AmisDialog(tk.Toplevel):
         self.tree.grid(row=0, column=0, sticky="nsew")
         vs.grid(row=0, column=1, sticky="ns"); hs.grid(row=1, column=0, sticky="ew")
         top.grid_rowconfigure(0, weight=1); top.grid_columnconfigure(0, weight=1)
-        self.tree.bind("<Double-1>", lambda e: self.cell(self.tree, TCOLS, "amis_trips", TEDIT, e))
+        self.tree.bind("<Double-1>", lambda e: self.cell(self.tree, TVIS, "amis_trips", TEDIT, e))
         self.tree.bind("<<TreeviewSelect>>", self.pick)
         self.tree.bind("<Return>", lambda e: self.edit_trip())
 
@@ -515,7 +520,8 @@ class AmisDialog(tk.Toplevel):
         ttk.Checkbutton(bb, text="Показать все позиции (без фильтра по дате)", variable=self.v_all,
                         command=self.reload_items).pack(side=tk.LEFT)
         self.sum = ttk.Label(bb, text="", foreground="#0a58ca"); self.sum.pack(side=tk.RIGHT)
-        self.itree = ttk.Treeview(self.bot, columns=[c[0] for c in ICOLS], show="headings",
+        self.itree = ttk.Treeview(self.bot, columns=[c[0] for c in ICOLS],
+                                  displaycolumns=IVIS, show="headings",
                                   height=10, style="Am.Treeview")
         for k, t, w in ICOLS:
             self.itree.heading(k, text=t)
@@ -527,7 +533,7 @@ class AmisDialog(tk.Toplevel):
         vs2.grid(row=1, column=1, sticky="ns"); hs2.grid(row=2, column=0, sticky="ew")
         self.bot.grid_rowconfigure(1, weight=1); self.bot.grid_columnconfigure(0, weight=1)
         self.itree.tag_configure("wo", background="#e8f0fe")
-        self.itree.bind("<Double-1>", lambda e: self.cell(self.itree, ICOLS, "amis_items", IEDIT, e))
+        self.itree.bind("<Double-1>", lambda e: self.cell(self.itree, IVIS, "amis_items", IEDIT, e))
 
         foot = ttk.Frame(self, padding=(10, 2, 10, 8)); foot.pack(fill="x")
         self.detail = ttk.Label(foot, text="", foreground="#333333"); self.detail.pack(side=tk.LEFT)
@@ -656,7 +662,10 @@ class AmisDialog(tk.Toplevel):
         row = tree.identify_row(e.y); col = tree.identify_column(e.x)
         if not row or not col:
             return
-        key = cols[int(col[1:]) - 1][0]
+        idx = int(col[1:]) - 1
+        if idx < 0 or idx >= len(cols):
+            return
+        key = cols[idx]
         if key not in allowed:
             return
         box = tree.bbox(row, col)
@@ -793,13 +802,234 @@ class AmisDialog(tk.Toplevel):
         self.reload_items()
 
     # ---------- карточка рейса ----------
+    def _amis_items_tab(self, nb, win, tid, count_lbl=None):
+        """Вкладка «Позиции»: номенклатура рейса прямо в карточке."""
+        tr = self.trip(tid) or {}
+        tdate = tr.get("trip_date") or ""
+        f = ttk.Frame(nb, padding=10)
+        nb.add(f, text="  Позиции  ")
+        state = {"sel": None, "ed": None}
+
+        bar = ttk.Frame(f); bar.pack(fill="x")
+        tot = ttk.Label(bar, text="", foreground="#0a58ca", font=("Arial", 9, "bold"))
+        tot.pack(side=tk.RIGHT)
+
+        cols = [("project_name", "Проект", 175), ("article", "Артикул", 165),
+                ("name", "Наименование", 330), ("qty", "Кол-во", 72),
+                ("written_off", "Списан", 68), ("supplier", "Поставщик", 215),
+                ("manufacturer", "Производитель", 135)]
+        NUMK = {"qty"}
+        CBK = {"project_name", "article", "name", "supplier", "manufacturer", "written_off"}
+
+        wrap = ttk.Frame(f); wrap.pack(fill="both", expand=True, pady=(6, 0))
+        tv = ttk.Treeview(wrap, columns=[k for k, _, _ in cols], show="headings",
+                          height=9, style="Am.Treeview")
+        for k, lab, w in cols:
+            tv.heading(k, text=lab)
+            tv.column(k, width=w, anchor="e" if k == "qty" else "w")
+        vs = ttk.Scrollbar(wrap, orient=tk.VERTICAL, command=tv.yview)
+        hs = ttk.Scrollbar(wrap, orient=tk.HORIZONTAL, command=tv.xview)
+        tv.configure(yscroll=vs.set, xscroll=hs.set)
+        tv.grid(row=0, column=0, sticky="nsew")
+        vs.grid(row=0, column=1, sticky="ns")
+        hs.grid(row=1, column=0, sticky="ew")
+        wrap.grid_rowconfigure(0, weight=1); wrap.grid_columnconfigure(0, weight=1)
+        tv.tag_configure("wo", background="#e8f0fe")
+
+        frm = ttk.LabelFrame(f, text="Выбранная позиция · двойной клик по ячейке — быстрая правка", padding=8)
+        frm.pack(fill="x", pady=(8, 0))
+        e = {}
+        ttk.Label(frm, text="Наименование:").grid(row=0, column=0, sticky="w", pady=2)
+        e["name"] = ttk.Combobox(frm, values=self.values_for("name"), width=62)
+        e["name"].grid(row=0, column=1, columnspan=5, sticky="ew", pady=2)
+        ttk.Label(frm, text="Проект:").grid(row=1, column=0, sticky="w", pady=2)
+        e["project_name"] = ttk.Combobox(frm, values=self.values_for("project_name"), width=24)
+        e["project_name"].grid(row=1, column=1, sticky="w")
+        ttk.Label(frm, text="Артикул:").grid(row=1, column=2, sticky="e", padx=(10, 4))
+        e["article"] = ttk.Combobox(frm, values=self.values_for("article"), width=20)
+        e["article"].grid(row=1, column=3, sticky="w")
+        ttk.Label(frm, text="Кол-во:").grid(row=1, column=4, sticky="e", padx=(10, 4))
+        e["qty"] = ttk.Entry(frm, width=10); e["qty"].grid(row=1, column=5, sticky="w")
+        ttk.Label(frm, text="Поставщик:").grid(row=2, column=0, sticky="w", pady=2)
+        e["supplier"] = ttk.Combobox(frm, values=self.values_for("supplier"), width=30)
+        e["supplier"].grid(row=2, column=1, columnspan=2, sticky="ew")
+        ttk.Label(frm, text="Производитель:").grid(row=2, column=2, sticky="e", padx=(10, 4))
+        e["manufacturer"] = ttk.Combobox(frm, values=self.values_for("manufacturer"), width=18)
+        e["manufacturer"].grid(row=2, column=3, sticky="w")
+        ttk.Label(frm, text="Списан:").grid(row=2, column=4, sticky="e", padx=(10, 4))
+        e["written_off"] = ttk.Combobox(frm, values=["да", "нет"], state="readonly", width=8)
+        e["written_off"].grid(row=2, column=5, sticky="w")
+        ttk.Button(frm, text="Сохранить позицию", command=lambda: save_form()).grid(
+            row=3, column=4, columnspan=2, sticky="e", pady=(6, 0))
+        frm.grid_columnconfigure(1, weight=1)
+
+        def items():
+            return rows(self.conn, "amis_items", "trip_date=?", (tdate,))
+
+        def kill_ed():
+            if state["ed"] is not None:
+                try: state["ed"].destroy()
+                except Exception: pass
+                state["ed"] = None
+
+        def fill(iid):
+            r = self.conn.execute("SELECT * FROM amis_items WHERE id=?", (int(iid),)).fetchone()
+            if not r: return
+            state["sel"] = int(iid)
+            d = dict(r)
+            for k in e:
+                w = e[k]
+                if k == "written_off":
+                    w.set("да" if d["written_off"] else "нет")
+                else:
+                    w.set(fmt(d[k]) if k in NUMK else (d.get(k) or ""))
+
+        def refresh(keep=None):
+            kill_ed()
+            for i in tv.get_children(): tv.delete(i)
+            rs = items()
+            tq = 0.0; nw = 0
+            for r in rs:
+                tv.insert("", tk.END, iid=str(r["id"]), values=(
+                    r["project_name"], r["article"], r["name"], fmt(r["qty"]),
+                    "да" if r["written_off"] else "нет", r["supplier"], r["manufacturer"]),
+                    tags=("wo",) if r["written_off"] else ())
+                tq += num(r["qty"]); nw += 1 if r["written_off"] else 0
+            tot.config(text="позиций: %d · количество: %s · списано: %d" % (len(rs), fmt(tq), nw))
+            if count_lbl is not None:
+                try: count_lbl.config(text="Позиций с этой датой: %d" % len(rs))
+                except Exception: pass
+            sel = keep if (keep and tv.exists(str(keep))) else (
+                tv.get_children()[0] if tv.get_children() else None)
+            if sel:
+                tv.selection_set(sel); tv.see(sel); fill(sel)
+            else:
+                state["sel"] = None
+                for k in e:
+                    w = e[k]
+                    if k == "written_off": w.set("нет")
+                    else: w.set("")
+            self.reload()
+
+        def add():
+            cur = self.conn.execute(
+                "INSERT INTO amis_items (trip_date,project_name,name,updated_at) VALUES (?,?,?,?)",
+                (tdate, self.project, "Позиция", datetime.now().strftime("%d.%m.%Y %H:%M:%S")))
+            self.conn.commit()
+            refresh(cur.lastrowid)
+            e["name"].focus_set()
+
+        def dup():
+            if state["sel"] is None:
+                messagebox.showwarning("Внимание", "Выберите позицию", parent=win); return
+            d = dict(self.conn.execute("SELECT * FROM amis_items WHERE id=?",
+                                       (state["sel"],)).fetchone())
+            cur = self.conn.execute(
+                "INSERT INTO amis_items (trip_date,project_name,article,name,qty,written_off,"
+                "supplier,manufacturer,source,source_id,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                (tdate, d["project_name"], d["article"], d["name"], d["qty"], d["written_off"],
+                 d["supplier"], d["manufacturer"], d["source"], d["source_id"],
+                 datetime.now().strftime("%d.%m.%Y %H:%M:%S")))
+            self.conn.commit()
+            refresh(cur.lastrowid)
+
+        def dele():
+            sl = tv.selection()
+            if not sl:
+                messagebox.showwarning("Внимание", "Выберите позицию", parent=win); return
+            if messagebox.askyesno("Удалить", "Удалить выбранные позиции (%d)?" % len(sl), parent=win):
+                for i in sl:
+                    self.conn.execute("DELETE FROM amis_items WHERE id=?", (int(i),))
+                self.conn.commit()
+                refresh()
+
+        def clear():
+            if not items(): return
+            if messagebox.askyesno("Очистить", "Удалить ВСЕ позиции рейса за %s?" % tdate, parent=win):
+                self.conn.execute("DELETE FROM amis_items WHERE trip_date=?", (tdate,))
+                self.conn.commit()
+                refresh()
+
+        def pull():
+            self.from_source()
+            refresh()
+
+        def save_form():
+            if state["sel"] is None:
+                messagebox.showwarning("Внимание", "Выберите позицию или нажмите «Добавить»", parent=win)
+                return
+            vals = {}
+            for k, w in e.items():
+                v = w.get().strip()
+                if k == "qty": vals[k] = num(v)
+                elif k == "written_off": vals[k] = 1 if v == "да" else 0
+                else: vals[k] = v
+            vals["updated_at"] = datetime.now().strftime("%d.%m.%Y %H:%M:%S")
+            self.conn.execute("UPDATE amis_items SET %s WHERE id=?" % ",".join(
+                k + "=?" for k in vals), list(vals.values()) + [state["sel"]])
+            self.conn.commit()
+            refresh(state["sel"])
+
+        def cell_edit(ev):
+            if tv.identify_region(ev.x, ev.y) != "cell": return
+            row = tv.identify_row(ev.y); col = tv.identify_column(ev.x)
+            if not row or not col: return
+            idx = int(col[1:]) - 1
+            if idx < 0 or idx >= len(cols): return
+            key = cols[idx][0]
+            box = tv.bbox(row, col)
+            if not box: return
+            x, y, w, h = box
+            kill_ed()
+            rid = int(row)
+            d = dict(self.conn.execute("SELECT * FROM amis_items WHERE id=?", (rid,)).fetchone())
+            if key in CBK:
+                wdg = ttk.Combobox(tv, values=["да", "нет"] if key == "written_off"
+                                   else self.values_for(key))
+                wdg.set("да" if key == "written_off" and d["written_off"] else
+                        ("нет" if key == "written_off" else (d.get(key) or "")))
+            else:
+                wdg = ttk.Entry(tv)
+                wdg.insert(0, fmt(d[key]))
+                wdg.select_range(0, tk.END)
+            wdg.place(x=x, y=y, width=w, height=h); wdg.focus_set()
+
+            def commit(e2=None):
+                v = wdg.get().strip()
+                if key == "qty": val = num(v)
+                elif key == "written_off": val = 1 if v == "да" else 0
+                else: val = v
+                kill_ed()
+                self.conn.execute("UPDATE amis_items SET %s=?, updated_at=? WHERE id=?" % key,
+                                  (val, datetime.now().strftime("%d.%m.%Y %H:%M:%S"), rid))
+                self.conn.commit()
+                refresh(rid)
+
+            if key == "written_off":
+                wdg.bind("<<ComboboxSelected>>", commit)
+            wdg.bind("<Return>", commit); wdg.bind("<Tab>", commit)
+            wdg.bind("<Escape>", lambda e2: kill_ed())
+            if key not in CBK:
+                wdg.bind("<FocusOut>", commit)
+            state["ed"] = wdg
+
+        for t, c, wd in (("Добавить", add, 10), ("Дублировать", dup, 12),
+                         ("Удалить", dele, 9), ("Из Закупок / Заказов", pull, 20),
+                         ("Очистить всё", clear, 13)):
+            ttk.Button(bar, text=t, command=c, width=wd).pack(side=tk.LEFT, padx=2)
+        tv.bind("<<TreeviewSelect>>", lambda ev: fill(tv.selection()[0]) if tv.selection() else None)
+        tv.bind("<Double-1>", cell_edit)
+        tv.bind("<Delete>", lambda ev: dele())
+        refresh()
+
     def edit_trip(self):
         t = self.trip(self._tid) if self._tid else None
         if not t:
             messagebox.showwarning("Внимание", "Выберите рейс", parent=self); return
         win = tk.Toplevel(self); win.title("Рейс №%s — все поля" % t["id"])
-        win.geometry("720x420"); win.transient(self)
-        f = ttk.Frame(win, padding=14); f.pack(fill="both", expand=True)
+        win.geometry("900x640"); win.transient(self)
+        nb = ttk.Notebook(win); nb.pack(fill="both", expand=True, padx=10, pady=8)
+        f = ttk.Frame(nb, padding=14); nb.add(f, text="  Рейс  ")
         ents = {}
         for i, (k, lab) in enumerate((("trip_date", "Дата"), ("brought_by", "Привез"),
                                       ("received_by", "Получил"), ("document", "Документ"),
@@ -809,16 +1039,22 @@ class AmisDialog(tk.Toplevel):
                 e = ttk.Entry(f, width=20); e.insert(0, pdate(t[k]))
                 e.grid(row=i, column=1, sticky="w"); ents[k] = e
             else:
-                cb = ttk.Combobox(f, values=self.values_for(k), width=52)
+                cb = ttk.Combobox(f, values=self.values_for(k), width=58)
                 cb.set(t.get(k) or ""); cb.grid(row=i, column=1, sticky="ew"); ents[k] = cb
         ttk.Label(f, text="Комментарий:").grid(row=5, column=0, sticky="nw", pady=4)
-        txt = tk.Text(f, height=6, width=54); txt.insert("1.0", t["comment"] or "")
-        txt.grid(row=5, column=1, sticky="ew")
+        txt = tk.Text(f, height=7, width=60); txt.insert("1.0", t["comment"] or "")
+        txt.grid(row=5, column=1, sticky="nsew")
         f.grid_columnconfigure(1, weight=1)
+        f.grid_rowconfigure(5, weight=1)
         n = self.conn.execute("SELECT COUNT(*) c FROM amis_items WHERE trip_date=?",
                               (t["trip_date"],)).fetchone()["c"]
-        ttk.Label(f, text="Позиций с этой датой: %d" % n, foreground="#0a58ca").grid(
-            row=6, column=0, columnspan=2, sticky="w", pady=8)
+        cnt = ttk.Label(f, text="Позиций с этой датой: %d" % n, foreground="#0a58ca")
+        cnt.grid(row=6, column=0, columnspan=2, sticky="w", pady=8)
+        ttk.Label(f, foreground="gray", justify="left",
+                  text="Код рейса: %s · связь с позициями по ДАТЕ." % t["id"] + NL +
+                       "При смене даты позиции переезжают на новую дату автоматически."
+                  ).grid(row=7, column=0, columnspan=2, sticky="w")
+        self._amis_items_tab(nb, win, t["id"], cnt)
 
         def save():
             old = t["trip_date"]
@@ -835,13 +1071,12 @@ class AmisDialog(tk.Toplevel):
                                   (vals["trip_date"], old))
             self.conn.commit(); win.destroy(); self.reload()
 
-        b = ttk.Frame(win, padding=(12, 0, 12, 12)); b.pack(fill="x")
+        b = ttk.Frame(win, padding=(10, 0, 10, 10)); b.pack(fill="x")
         ttk.Button(b, text="Сохранить", command=save).pack(side=tk.LEFT, padx=4)
         ttk.Button(b, text="Распечатать", command=lambda: (save(), self.print_trip())).pack(side=tk.LEFT, padx=4)
         ttk.Button(b, text="Отмена", command=win.destroy).pack(side=tk.LEFT, padx=4)
         win.bind("<Escape>", lambda e: win.destroy()); win.grab_set()
 
-    # ---------- печать ----------
     def print_trip(self):
         t = self.trip(self._tid) if self._tid else None
         if not t:
