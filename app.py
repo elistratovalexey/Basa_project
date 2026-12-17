@@ -558,14 +558,14 @@ class ProjectManagerApp:
         # === Кнопка ЗАКАЗЫ перенесена сюда из вкладки «Закупки» ===
         ttk.Button(nav, text="ЗАКАЗЫ", style='Orders.TButton',
                    command=self.show_orders).pack(side=tk.LEFT, padx=10)
-        _row2 = ttk.Frame(frame_project)
-        _row2.grid(row=1, column=0, columnspan=40, sticky="w", padx=2, pady=(2, 0))
+        _row2 = ttk.Frame(nav)
+        _row2.pack(fill='x', padx=2, pady=(6, 2))
         ttk.Button(_row2, text="ОТВЕЗ в АМИС", style='Orders.TButton',
-                   command=self.open_amis).pack(side=tk.LEFT, padx=10)
+                   command=self.open_amis).pack(side=tk.LEFT, padx=3, pady=2)
         ttk.Button(_row2, text="ЗАКАЗ ТРАНСПОРТА", style='Orders.TButton',
-                   command=self.open_transport).pack(side=tk.LEFT, padx=10)
+                   command=self.open_transport).pack(side=tk.LEFT, padx=3, pady=2)
         ttk.Button(_row2, text="Расчёт оснастки", style='Orders.TButton',
-                   command=self.open_tooling_calc).pack(side=tk.LEFT, padx=10)
+                   command=self.open_tooling_calc).pack(side=tk.LEFT, padx=3, pady=2)
 
         ttk.Label(frame_project, text="Проект:").grid(row=1, column=0, sticky="w", pady=5)
         self.combo_projects = ttk.Combobox(frame_project, state="readonly", width=40)
