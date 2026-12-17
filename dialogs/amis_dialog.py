@@ -71,6 +71,15 @@ def pick(cols, *names):
     return None
 
 
+def dkey(v):
+    """Ключ сортировки: настоящая дата из дд-мм-гг (пустые — в конец)."""
+    s = pdate(v)
+    try:
+        return datetime.strptime(s, DFMT).date()
+    except Exception:
+        return date.min
+
+
 SCHEMA = [
     ("amis_trips", """trip_date TEXT DEFAULT '', comment TEXT DEFAULT '',
         brought_by TEXT DEFAULT '', received_by TEXT DEFAULT '', document TEXT DEFAULT '',
@@ -530,7 +539,9 @@ class AmisDialog(tk.Toplevel):
 
     # ---------- данные ----------
     def trips(self):
-        return rows(self.conn, "amis_trips", order="trip_date DESC, id DESC")
+        rs = rows(self.conn, "amis_trips")
+        rs.sort(key=lambda r: (dkey(r.get("trip_date")), r["id"]), reverse=True)
+        return rs
 
     def trip(self, tid):
         r = self.conn.execute("SELECT * FROM amis_trips WHERE id=?", (tid,)).fetchone()

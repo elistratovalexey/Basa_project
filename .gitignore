@@ -53,3 +53,7 @@ backups/
 
 version.json
 
+projects.db
+projects.db-journal
+projects.db-wal
+projects.db-shm

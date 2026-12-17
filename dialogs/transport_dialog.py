@@ -90,6 +90,15 @@ def inn_ok(inn):
     return False
 
 
+def dkey(v):
+    """Ключ сортировки: настоящая дата из дд-мм-гг (пустые — в конец)."""
+    s = pdate(v)
+    try:
+        return datetime.strptime(s, DFMT).date()
+    except Exception:
+        return date.min
+
+
 SCHEMA = [
     ("transport_settings", "dadata_token TEXT DEFAULT ''"),
     ("transport_payers", "name TEXT UNIQUE NOT NULL, inn TEXT DEFAULT '', note TEXT DEFAULT ''"),
@@ -1007,6 +1016,8 @@ class TransportDialog(tk.Toplevel):
         ensure(self.conn)
         self._ed = None
         self._oid = None
+        self._sort_key = "order_date"
+        self._sort_desc = True
         st = ttk.Style(self)
         st.configure("Tr.Treeview", rowheight=26)
         st.configure("Tr.Treeview.Heading", padding=(6, 8, 6, 8), font=("Arial", 9, "bold"))
@@ -1033,7 +1044,7 @@ class TransportDialog(tk.Toplevel):
                         command=self.reload).pack(side=tk.LEFT, padx=8)
         self.lbl = ttk.Label(bar, text="", foreground="#0a58ca"); self.lbl.pack(side=tk.RIGHT)
 
-        top = ttk.LabelFrame(self, text="Заявки на транспорт · двойной клик — правка · даты дд-мм-гг · ∑ считается из таблицы мест", padding=6)
+        top = ttk.LabelFrame(self, text="Заявки на транспорт · двойной клик — правка · клик по «Дата заказа» / «Дата отправки» — сортировка · ∑ из таблицы мест", padding=6)
         top.pack(fill="both", expand=True, padx=10, pady=4)
         self.tree = ttk.Treeview(top, columns=[c[0] for c in OCOLS], displaycolumns=OVIS,
                                  show="headings", height=13, style="Tr.Treeview")
@@ -1046,6 +1057,7 @@ class TransportDialog(tk.Toplevel):
         self.tree.grid(row=0, column=0, sticky="nsew"); vs.grid(row=0, column=1, sticky="ns")
         hs.grid(row=1, column=0, sticky="ew")
         top.grid_rowconfigure(0, weight=1); top.grid_columnconfigure(0, weight=1)
+        self._mark_sort()
         self.tree.tag_configure("nop", background="#fff8e1")
         self.tree.bind("<Double-1>", lambda e: self.cell(self.tree, OVIS, "transport_orders", e))
         self.tree.bind("<<TreeviewSelect>>", self.pick)
@@ -1105,8 +1117,32 @@ class TransportDialog(tk.Toplevel):
 
     def orders(self):
         if self.v_proj.get() and self.project:
-            return rows(self.conn, "transport_orders", "project_name=?", (self.project,))
-        return rows(self.conn, "transport_orders")
+            rs = rows(self.conn, "transport_orders", "project_name=?", (self.project,))
+        else:
+            rs = rows(self.conn, "transport_orders")
+        key = getattr(self, "_sort_key", "order_date")
+        desc = getattr(self, "_sort_desc", True)
+        if key in DATEF:
+            rs.sort(key=lambda r: (dkey(r.get(key)), r["id"]), reverse=desc)
+        else:
+            rs.sort(key=lambda r: r["id"], reverse=desc)
+        return rs
+
+    def _sort_by(self, key):
+        if getattr(self, "_sort_key", None) == key:
+            self._sort_desc = not self._sort_desc
+        else:
+            self._sort_key = key
+            self._sort_desc = True
+        self._mark_sort()
+        self.reload()
+
+    def _mark_sort(self):
+        for k, t, _w in OCOLS:
+            if k in DATEF:
+                arrow = (" ▼" if self._sort_desc else " ▲") if k == self._sort_key else ""
+                self.tree.heading(k, text=t + arrow,
+                                  command=lambda kk=k: self._sort_by(kk))
 
     def items_of(self, oid):
         return [dict(r) for r in self.conn.execute(
