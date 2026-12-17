@@ -353,116 +353,308 @@ def build_amis_docx(path, trip, items):
 
 
 # ======================= выбор из Закупок / Заказов =======================
+def sp_tables(conn):
+    try:
+        return [r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")]
+    except Exception:
+        return []
+
+
+def sp_cols(conn, t):
+    try:
+        return [r[1] for r in conn.execute('PRAGMA table_info("%s")' % t)]
+    except Exception:
+        return []
+
+
+def sp_first(cols, *names):
+    low = {c.lower(): c for c in cols}
+    for n in names:
+        if n.lower() in low:
+            return low[n.lower()]
+    return None
+
+
+def sp_like(cols, *subs):
+    for x in subs:
+        for c in cols:
+            if x.lower() in c.lower():
+                return c
+    return None
+
+
+def _proj_expr(alias, cols):
+    c = sp_first(cols, "project_name", "project")
+    if c:
+        return 'IFNULL(%s."%s",\'\')' % (alias, c)
+    c = sp_first(cols, "project_id")
+    if c:
+        return "IFNULL((SELECT name FROM projects WHERE id=%s.%s),'')" % (alias, c)
+    return "''"
+
+
+def _ship_expr(alias, cols):
+    n = sp_first(cols, "number", "batch_number", "shipment_number", "name", "title", "batch")
+    inv = sp_first(cols, "invoice", "invoice_number", "inv_number")
+    parts = []
+    if n:
+        parts.append('%s."%s"' % (alias, n))
+    if inv:
+        parts.append('%s."%s"' % (alias, inv))
+    if not parts:
+        return ("'№' || %s.id" % alias) if "id" in cols else "''"
+    return "TRIM(%s)" % " || ' · ' || ".join("IFNULL(%s,'')" % p for p in parts)
+
+
+def _sp_query(conn, it, pt, fk, ic, pc, doc_expr, source):
+    n = sp_first(ic, "name", "nomenclature", "title", "description")
+    if not n:
+        return [], "нет колонки наименования"
+    a = sp_first(ic, "article", "art", "articul", "sku", "part_number", "code")
+    q = sp_first(ic, "quantity", "qty", "count", "amount")
+    man = sp_first(ic, "manufacturer", "brand", "producer")
+    sup_i = sp_first(ic, "supplier", "supplier_name", "vendor")
+    sup_p = sp_first(pc, "supplier", "supplier_name", "vendor") if pc else None
+    sup = ('IFNULL(i."%s",\'\')' % sup_i) if sup_i else (
+        ('IFNULL(s."%s",\'\')' % sup_p) if sup_p else "''")
+    mene = ('IFNULL(i."%s",\'\')' % man) if man else "''"
+    party = "COALESCE(NULLIF(%s,''), %s)" % (sup, mene)
+    proj = _proj_expr("i", ic)
+    if proj == "''" and pc:
+        proj = _proj_expr("s", pc)
+    ship = _ship_expr("s", pc) if pc else _ship_expr("i", ic)
+    sql = ('SELECT i.id AS id, %s AS proj, %s AS shipment, %s AS party, %s AS article, '
+           'IFNULL(i."%s",\'\') AS name, %s AS qty, %s AS doc, %s AS sup, %s AS man '
+           'FROM "%s" i'
+           % (proj, ship, party, ('IFNULL(i."%s",\'\')' % a) if a else "''", n,
+              ('i."%s"' % q) if q else "0", doc_expr, sup, mene, it))
+    if pc and fk:
+        sql += ' LEFT JOIN "%s" s ON s.id = i."%s"' % (pt, fk)
+    sql += " ORDER BY i.id DESC"
+    try:
+        out = []
+        for r in conn.execute(sql):
+            d = dict(r)
+            out.append({"proj": d["proj"] or "", "shipment": d["shipment"] or "",
+                        "party": d["party"] or "", "article": d["article"] or "",
+                        "name": d["name"] or "", "qty": num(d["qty"]), "doc": d["doc"] or "",
+                        "supplier": d["sup"] or "", "manufacturer": d["man"] or "",
+                        "source": source, "id": d["id"]})
+        return out, ""
+    except Exception as e:
+        return [], str(e)
+
+
+def sp_load_purchases(conn):
+    """Позиции Закупок Россия: схема определяется автоматически."""
+    tabs = sp_tables(conn)
+    if not tabs:
+        return [], "база недоступна"
+    tried = []
+    pairs = [("purchase_spec_items", "purchase_specifications"),
+             ("purchase_spec_items", "purchase_specs"),
+             ("purchase_spec_items", "purchase_spec"),
+             ("purchase_spec_positions", "purchase_specifications"),
+             ("purchase_items", "purchases"),
+             ("purchase_positions", "purchases")]
+    for it, pt in pairs:
+        if it not in tabs:
+            continue
+        ic = sp_cols(conn, it)
+        pc = sp_cols(conn, pt) if pt in tabs else []
+        fk = None
+        if pc:
+            fk = sp_first(ic, "spec_id", "specification_id", "purchase_spec_id",
+                          "purchase_id", "parent_id", "batch_id") or sp_like(ic, "spec_id")
+        doc = "'Счёт №' || IFNULL(s.id, i.id)" if (pc and fk) else "'Счёт №' || i.id"
+        res, err = _sp_query(conn, it, pt if pc else None, fk, ic, pc, doc, "purchase")
+        if res:
+            return res, ""
+        tried.append("%s (%s)" % (it, err or "0 строк"))
+    for it in tabs:
+        low = it.lower()
+        if "purchase" not in low and "zakup" not in low:
+            continue
+        ic = sp_cols(conn, it)
+        if not sp_first(ic, "name", "nomenclature", "title"):
+            continue
+        pt, pc, fk = None, [], None
+        for cand in tabs:
+            cl = cand.lower()
+            if cand != it and "purchase" in cl and ("spec" in cl or "batch" in cl):
+                pt = cand
+                pc = sp_cols(conn, cand)
+                fk = sp_first(ic, "spec_id", "purchase_spec_id", "purchase_id",
+                              "parent_id") or sp_like(ic, "spec_id")
+                break
+        doc = "'Счёт №' || IFNULL(s.id, i.id)" if (pc and fk) else "'Счёт №' || i.id"
+        res, err = _sp_query(conn, it, pt, fk, ic, pc, doc, "purchase")
+        if res:
+            return res, ""
+        tried.append("%s (%s)" % (it, err or "0 строк"))
+    cand = [t for t in tabs if "purchase" in t.lower()]
+    return [], ("позиции закупок не найдены. Таблицы: " + (", ".join(cand) or "нет") +
+                ("; попытки: " + "; ".join(tried[:3]) if tried else ""))
+
+
+def sp_load_orders(conn):
+    tabs = sp_tables(conn)
+    if "orders" not in tabs:
+        return [], "нет таблицы orders"
+    oc = sp_cols(conn, "orders")
+    bt = None
+    for c in ("order_batches", "batches", "order_batch", "shipments", "supplies", "deliveries"):
+        if c in tabs:
+            bt = c
+            break
+    fk = sp_first(oc, "order_batch_id", "batch_id", "shipment_id", "supply_id", "delivery_id")
+    bc = sp_cols(conn, bt) if bt else []
+    if not fk or not bc:
+        bt, bc, fk = None, [], None
+    doc = ("'Заказ №' || IFNULL(i.\"%s\", i.id)" % fk) if fk else "'Заказ №' || i.id"
+    return _sp_query(conn, "orders", bt, fk, oc, bc, doc, "orders")
+
+
 class SourcePicker(tk.Toplevel):
-    def __init__(self, parent, conn, trip_date, on_add):
+    """Подтягивание позиций: фильтр по проекту, поиск, столбец Поставка, мультивыбор."""
+
+    COLS = [("proj", "Проект", 170), ("shipment", "Поставка", 155),
+            ("party", "Поставщик / Производитель", 215), ("article", "Артикул", 155),
+            ("name", "Наименование", 355), ("qty", "Кол-во", 72), ("doc", "Документ", 140)]
+
+    def __init__(self, parent, conn, trip_date, on_add, project=""):
         super().__init__(parent)
         self.conn, self.trip_date, self.on_add = conn, trip_date, on_add
         self.title("Подтянуть позиции · дата рейса " + (trip_date or "—"))
-        self.geometry("1280x680")
+        self.geometry("1440x740")
         self.transient(parent)
-        nb = ttk.Notebook(self); nb.pack(fill="both", expand=True, padx=10, pady=8)
         self.views = {}
-        for key, title in (("purchase", "Закупки Россия"), ("orders", "Заказы")):
-            f = ttk.Frame(nb, padding=8); nb.add(f, text="  " + title + "  ")
-            bar = ttk.Frame(f); bar.pack(fill="x")
-            ttk.Label(bar, text="Поиск:").pack(side=tk.LEFT)
-            e = ttk.Entry(bar, width=42); e.pack(side=tk.LEFT, padx=6)
-            lbl = ttk.Label(bar, text="", foreground="#0a58ca"); lbl.pack(side=tk.RIGHT)
-            cols = [("proj", "Проект", 170), ("party", "Поставщик / Производитель", 230),
-                    ("article", "Артикул", 165), ("name", "Наименование", 400),
-                    ("qty", "Кол-во", 75), ("doc", "Документ", 160)]
-            tv = ttk.Treeview(f, columns=[c[0] for c in cols], show="headings",
-                              height=16, selectmode="extended")
-            for k, t, w in cols:
-                tv.heading(k, text=t); tv.column(k, width=w, anchor="e" if k == "qty" else "w")
+
+        st = ttk.Style(self)
+        st.configure("Sp.Treeview", rowheight=25)
+        st.configure("Sp.Treeview.Heading", padding=(5, 8, 5, 8), font=("Arial", 9, "bold"))
+
+        bar = ttk.Frame(self, padding=(10, 8)); bar.pack(fill="x")
+        ttk.Label(bar, text="Проект:").pack(side=tk.LEFT)
+        self.c_proj = ttk.Combobox(bar, width=30, state="readonly")
+        self.c_proj.pack(side=tk.LEFT, padx=(4, 14))
+        self.c_proj.bind("<<ComboboxSelected>>", lambda e: self.apply_filters())
+        ttk.Label(bar, text="Поиск:").pack(side=tk.LEFT)
+        self.e_find = ttk.Entry(bar, width=38); self.e_find.pack(side=tk.LEFT, padx=6)
+        self.e_find.bind("<KeyRelease>", lambda e: self.apply_filters())
+        ttk.Button(bar, text="Сбросить", command=self.reset).pack(side=tk.LEFT, padx=4)
+        self.total = ttk.Label(bar, text="", foreground="#0a58ca"); self.total.pack(side=tk.RIGHT)
+
+        self.nb = ttk.Notebook(self); self.nb.pack(fill="both", expand=True, padx=10, pady=4)
+        for key, title, loader in (("purchase", "Закупки Россия", sp_load_purchases),
+                                   ("orders", "Заказы", sp_load_orders)):
+            f = ttk.Frame(self.nb, padding=6); self.nb.add(f, text="  " + title + "  ")
+            tv = ttk.Treeview(f, columns=[c[0] for c in self.COLS], show="headings",
+                              selectmode="extended", style="Sp.Treeview")
+            for k, t, w in self.COLS:
+                tv.heading(k, text=t)
+                tv.column(k, width=w, anchor="e" if k == "qty" else "w")
             vs = ttk.Scrollbar(f, orient=tk.VERTICAL, command=tv.yview)
-            tv.configure(yscroll=vs.set)
-            tv.pack(side=tk.LEFT, fill="both", expand=True, pady=6)
-            vs.pack(side=tk.RIGHT, fill="y")
-            e.bind("<KeyRelease>", lambda ev, k=key: self.fill(k))
-            self.views[key] = {"tv": tv, "e": e, "lbl": lbl, "data": []}
-            self.load(key)
-            self.fill(key)
-        bot = ttk.Frame(self, padding=(10, 0, 10, 10)); bot.pack(fill="x")
-        ttk.Button(bot, text="Добавить выбранные в рейс", command=self.add).pack(side=tk.LEFT, padx=4)
+            hs = ttk.Scrollbar(f, orient=tk.HORIZONTAL, command=tv.xview)
+            tv.configure(yscroll=vs.set, xscroll=hs.set)
+            tv.grid(row=0, column=0, sticky="nsew")
+            vs.grid(row=0, column=1, sticky="ns")
+            hs.grid(row=1, column=0, sticky="ew")
+            f.grid_rowconfigure(0, weight=1); f.grid_columnconfigure(0, weight=1)
+            info = ttk.Label(f, text="", foreground="#b02a37", justify="left", wraplength=1300)
+            info.grid(row=2, column=0, columnspan=2, sticky="w", pady=(4, 0))
+            tv.bind("<Double-1>", lambda e, k=key: self.add_one(k))
+            data, err = loader(self.conn)
+            self.views[key] = {"tv": tv, "data": data, "info": info, "err": err, "title": title}
+
+        bot = ttk.Frame(self, padding=(10, 4, 10, 10)); bot.pack(fill="x")
+        ttk.Button(bot, text="Добавить выбранные в рейс", command=self.add).pack(side=tk.LEFT, padx=3)
+        ttk.Button(bot, text="Выбрать всё в вкладке", command=self.select_all).pack(side=tk.LEFT, padx=3)
+        ttk.Button(bot, text="Снять выделение", command=self.clear_sel).pack(side=tk.LEFT, padx=3)
         ttk.Label(bot, foreground="gray",
-                  text="Ctrl+клик — несколько строк").pack(side=tk.LEFT, padx=10)
+                  text="Ctrl+клик — несколько · двойной клик — добавить строку сразу").pack(side=tk.LEFT, padx=10)
         ttk.Button(bot, text="Закрыть", command=self.destroy).pack(side=tk.RIGHT)
         self.bind("<Escape>", lambda e: self.destroy())
-        self.grab_set()
 
-    def load(self, key):
-        c = self.conn
-        out = []
-        if key == "purchase":
-            ic = cols_of(c, "purchase_spec_items")
-            sc = cols_of(c, "purchase_specifications")
-            if ic and sc:
-                a = pick(ic, "article", "art", "articul", "code") or "''"
-                n = pick(ic, "name", "nomenclature", "title") or "''"
-                q = pick(ic, "quantity", "qty", "count") or "0"
-                sup = pick(sc, "supplier") or "''"
-                pid = pick(sc, "project_id")
-                proj = "IFNULL((SELECT name FROM projects WHERE id=s.%s),'')" % pid if pid else "''"
-                doc = "s.id"
-                sql = ("SELECT i.id id, %s proj, s.%s party, i.%s article, i.%s name, "
-                       "i.%s qty, %s doc FROM purchase_spec_items i "
-                       "JOIN purchase_specifications s ON s.id=i.spec_id ORDER BY i.id DESC"
-                       % (proj, sup, a, n, q, doc))
-                try:
-                    for r in c.execute(sql):
-                        d = dict(r)
-                        out.append({"proj": d["proj"], "party": d["party"], "article": d["article"],
-                                    "name": d["name"], "qty": num(d["qty"]),
-                                    "doc": "Счёт №%s" % d["doc"], "supplier": d["party"],
-                                    "manufacturer": "", "source": "purchase", "id": d["id"]})
-                except Exception:
-                    pass
-        else:
-            oc = cols_of(c, "orders")
-            if oc:
-                a = pick(oc, "article", "art") or "''"
-                n = pick(oc, "name", "nomenclature") or "''"
-                q = pick(oc, "quantity", "qty") or "0"
-                m = pick(oc, "manufacturer") or "''"
-                p = pick(oc, "project_name") or "''"
-                sup = pick(oc, "supplier") or "''"
-                b = pick(oc, "order_batch_id")
-                doc = ("'Заказ №'||%s" % b) if b else "''"
-                sql = ("SELECT id, %s proj, %s party, %s article, %s name, %s qty, %s doc, "
-                       "%s sup, %s man FROM orders ORDER BY id DESC" % (p, m, a, n, q, doc, sup, m))
-                try:
-                    for r in c.execute(sql):
-                        d = dict(r)
-                        out.append({"proj": d["proj"], "party": d["party"], "article": d["article"],
-                                    "name": d["name"], "qty": num(d["qty"]), "doc": d["doc"],
-                                    "supplier": d["sup"], "manufacturer": d["man"],
-                                    "source": "orders", "id": d["id"]})
-                except Exception:
-                    pass
-        self.views[key]["data"] = out
+        projs = set()
+        for r in rows(self.conn, "projects"):
+            if r.get("name"):
+                projs.add(r["name"])
+        for v in self.views.values():
+            for d in v["data"]:
+                if d["proj"]:
+                    projs.add(d["proj"])
+        vals = ["Все проекты"] + sorted(projs, key=str.lower)
+        self.c_proj["values"] = vals
+        self.c_proj.set(project if project in vals else "Все проекты")
+        self.apply_filters()
+        self.update_idletasks()
+        try:
+            self.grab_set()
+        except tk.TclError:
+            pass
 
-    def fill(self, key):
+    def reset(self):
+        self.c_proj.set("Все проекты")
+        self.e_find.delete(0, tk.END)
+        self.apply_filters()
+
+    def cur_key(self):
+        i = self.nb.index(self.nb.select())
+        return ("purchase", "orders")[i]
+
+    def apply_filters(self):
+        proj = self.c_proj.get()
+        q = (self.e_find.get() or "").strip().lower()
+        shown_all = 0
+        for key, v in self.views.items():
+            tv = v["tv"]
+            for i in tv.get_children():
+                tv.delete(i)
+            n = 0
+            for idx, d in enumerate(v["data"]):
+                if proj and proj != "Все проекты" and d["proj"] != proj:
+                    continue
+                if q and q not in " ".join(str(x) for x in d.values()).lower():
+                    continue
+                tv.insert("", tk.END, iid=str(idx), values=(
+                    d["proj"], d["shipment"], d["party"], d["article"],
+                    d["name"], fmt(d["qty"]), d["doc"]))
+                n += 1
+            shown_all += n
+            if v["err"] and not v["data"]:
+                v["info"].config(text="⚠ " + v["err"], foreground="#b02a37")
+            elif n == 0 and v["data"]:
+                v["info"].config(text="Под текущий фильтр ничего не подходит — нажмите «Сбросить».",
+                                 foreground="#b8860b")
+            else:
+                v["info"].config(text="")
+            self.nb.tab(self.nb.index(0) if key == "purchase" else self.nb.index(1),
+                        text="  %s (%d)  " % (v["title"], n))
+        self.total.config(text="показано строк: %d" % shown_all)
+
+    def select_all(self):
+        v = self.views[self.cur_key()]
+        v["tv"].selection_set(v["tv"].get_children())
+
+    def clear_sel(self):
+        for v in self.views.values():
+            v["tv"].selection_remove(v["tv"].get_children())
+
+    def add_one(self, key):
         v = self.views[key]
-        tv = v["tv"]
-        for i in tv.get_children():
-            tv.delete(i)
-        q = (v["e"].get() or "").lower()
-        n = 0
-        for i, d in enumerate(v["data"]):
-            if q and q not in " ".join(str(x) for x in d.values()).lower():
-                continue
-            tv.insert("", tk.END, iid=str(i), values=(d["proj"], d["party"], d["article"],
-                                                      d["name"], fmt(d["qty"]), d["doc"]))
-            n += 1
-        v["lbl"].config(text="строк: %d" % n)
+        sel = v["tv"].selection()
+        if not sel:
+            return
+        self.on_add(v["data"][int(sel[0])])
+        messagebox.showinfo("Добавлено", "Позиция добавлена в рейс за %s" % self.trip_date, parent=self)
+        self.destroy()
 
     def add(self):
         total = 0
-        for key, v in self.views.items():
+        for v in self.views.values():
             for iid in v["tv"].selection():
-                d = v["data"][int(iid)]
-                self.on_add(d)
+                self.on_add(v["data"][int(iid)])
                 total += 1
         if total:
             messagebox.showinfo("Готово", "Добавлено позиций: %d" % total, parent=self)
