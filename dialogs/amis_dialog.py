@@ -500,7 +500,8 @@ class AmisDialog(tk.Toplevel):
 
         self.bot = ttk.LabelFrame(self, text="Номенклатура — связь по ДАТЕ", padding=6)
         self.bot.pack(fill="both", expand=True, padx=10, pady=4)
-        bb = ttk.Frame(self.bot); bb.pack(fill="x")
+        bb = ttk.Frame(self.bot)
+        bb.grid(row=0, column=0, columnspan=2, sticky="ew")
         self.v_all = tk.BooleanVar(value=False)
         ttk.Checkbutton(bb, text="Показать все позиции (без фильтра по дате)", variable=self.v_all,
                         command=self.reload_items).pack(side=tk.LEFT)
