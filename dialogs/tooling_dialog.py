@@ -64,6 +64,18 @@ MONEY_KEYS = {"paint", "total", "total_coef", "sale"}
 TEXT_KEYS = {"customer", "manager", "num", "make"}
 LEFT_KEYS = {"customer", "manager", "name", "make", "note", "term_unit"}
 
+# персональная ставка записи: (поле в tooling_items, ключ в настройках, единица)
+RATE_OF = {
+    "c_days": ("r_day", "rate_day", "₽/день"),
+    "cl_qty": ("r_clamp", "rate_clamp", "₽/шт"),
+    "pn_qty": ("r_pneum", "rate_pneum", "₽/шт"),
+    "mo_qty": ("r_motor", "rate_motor", "₽/шт"),
+    "mt_kg": ("r_kg", "rate_kg", "₽/кг"),
+    "ma_h": ("r_mach", "rate_hour_mach", "₽/час"),
+    "as_h": ("r_ass", "rate_hour_ass", "₽/час"),
+    "sc_days": ("r_scan", "rate_scan", "₽/день"),
+}
+
 
 def num(v, d=0.0):
     try:
@@ -158,7 +170,7 @@ class ToolingCalcDialog(tk.Toplevel):
         foot = ttk.Frame(self, padding=(10, 4, 10, 10))
         foot.pack(fill="x")
         ttk.Label(foot, foreground="gray", justify="left",
-                  text="Стоимость = количество × ставка из «Настроек». Итого с/с × коэфф.себестоимости × коэфф.продажи = цена без НДС; "
+                  text="Стоимость = количество × ставка (своя для позиции либо из «Настроек»). Итого с/с × коэфф.себестоимости × коэфф.продажи = цена без НДС; "
                        "цена с НДС = без НДС × (1 + НДС/100).\nЖёлтая строка — не заполнен заказчик или менеджер."
                   ).pack(side=tk.LEFT)
         ttk.Button(foot, text="Закрыть", command=self.destroy).pack(side=tk.RIGHT)
@@ -191,6 +203,9 @@ class ToolingCalcDialog(tk.Toplevel):
         for col in ("customer_id", "manager_id"):
             if col not in have:
                 c.execute("ALTER TABLE tooling_items ADD COLUMN %s INTEGER DEFAULT 0" % col)
+        for _rk, _sk, _u in RATE_OF.values():
+            if _rk not in have:
+                c.execute("ALTER TABLE tooling_items ADD COLUMN %s REAL DEFAULT NULL" % _rk)
         hs = {r[1] for r in c.execute("PRAGMA table_info(tooling_settings)")}
         for k in DEF:
             if k not in hs:
@@ -223,16 +238,32 @@ class ToolingCalcDialog(tk.Toplevel):
             a.append(self.project)
         return [dict(r) for r in self.db.conn.execute(sql + " ORDER BY number, id", a)]
 
+    def rate(self, r, key):
+        """Ставка позиции: своя, если задана, иначе из «Настроек»."""
+        rk, sk, _u = RATE_OF[key]
+        v = r.get(rk)
+        if v is None or str(v).strip() == "":
+            return self.s[sk]
+        return num(v, self.s[sk])
+
+    def own_rates(self, r):
+        n = 0
+        for rk, _sk, _u in RATE_OF.values():
+            v = r.get(rk)
+            if v is not None and str(v).strip() != "":
+                n += 1
+        return n
+
     def calc(self, r):
         s = self.s
-        d = {"c_cost": num(r["c_days"]) * s["rate_day"],
-             "cl_cost": num(r["cl_qty"]) * s["rate_clamp"],
-             "pn_cost": num(r["pn_qty"]) * s["rate_pneum"],
-             "mo_cost": num(r["mo_qty"]) * s["rate_motor"],
-             "mt_cost": num(r["mt_kg"]) * s["rate_kg"],
-             "ma_cost": num(r["ma_h"]) * s["rate_hour_mach"],
-             "as_cost": num(r["as_h"]) * s["rate_hour_ass"],
-             "sc_cost": num(r["sc_days"]) * s["rate_scan"]}
+        d = {"c_cost": num(r["c_days"]) * self.rate(r, "c_days"),
+             "cl_cost": num(r["cl_qty"]) * self.rate(r, "cl_qty"),
+             "pn_cost": num(r["pn_qty"]) * self.rate(r, "pn_qty"),
+             "mo_cost": num(r["mo_qty"]) * self.rate(r, "mo_qty"),
+             "mt_cost": num(r["mt_kg"]) * self.rate(r, "mt_kg"),
+             "ma_cost": num(r["ma_h"]) * self.rate(r, "ma_h"),
+             "as_cost": num(r["as_h"]) * self.rate(r, "as_h"),
+             "sc_cost": num(r["sc_days"]) * self.rate(r, "sc_days")}
         d["total"] = sum(d.values()) + num(r["paint"])
         d["total_coef"] = d["total"] * s["coef_cost"]
         d["sale"] = d["total_coef"] * s["coef_sale"]
@@ -338,8 +369,10 @@ class ToolingCalcDialog(tk.Toplevel):
             return
         cn = self.cust_name(r.get("customer_id")) or "— заказчик не указан"
         mn = self.mgr_name(r.get("manager_id")) or "— менеджер не указан"
-        self.detail.config(text="№%s · %s   |   Заказчик: %s   |   Менеджер: %s" % (
-            r["number"], r["name"], cn, mn))
+        _own = self.own_rates(r)
+        self.detail.config(text="№%s · %s   |   Заказчик: %s   |   Менеджер: %s%s" % (
+            r["number"], r["name"], cn, mn,
+            ("   |   своих цен: %d" % _own) if _own else ""))
         src = self.ftree if (e is not None and getattr(e, "widget", None) is self.ftree) else self.tree
         dst = self.tree if src is self.ftree else self.ftree
         if dst.exists(str(rid)) and str(rid) not in dst.selection():
@@ -545,7 +578,7 @@ class ToolingCalcDialog(tk.Toplevel):
         r = self._get(rid)
         win = tk.Toplevel(self)
         win.title("Позиция №%s — все поля" % r["number"])
-        win.geometry("700x800")
+        win.geometry("1010x830")
         win.transient(self)
         f = ttk.Frame(win, padding=12)
         f.pack(fill="both", expand=True)
@@ -598,13 +631,51 @@ class ToolingCalcDialog(tk.Toplevel):
         e_proj = ttk.Entry(f, width=20)
         e_proj.insert(0, r["project_name"] or "")
         e_proj.grid(row=3, column=3, sticky="ew")
-        ents = {}
+
+        ents, rents, rmarks = {}, {}, {}
         for i, (k, lab) in enumerate(NUM_FIELDS, start=4):
             ttk.Label(f, text=lab).grid(row=i, column=0, sticky="w", pady=2)
             e = ttk.Entry(f, width=16)
             e.insert(0, qty(r[k]))
             e.grid(row=i, column=1, sticky="w")
             ents[k] = e
+            if k not in RATE_OF:
+                ttk.Label(f, text="сумма, ₽ — без множителя", foreground="#666666").grid(
+                    row=i, column=2, columnspan=2, sticky="w", padx=(14, 0))
+                continue
+            rk, sk, unit = RATE_OF[k]
+            own = r.get(rk)
+            shown = num(own) if own is not None and str(own).strip() != "" else self.s[sk]
+            ttk.Label(f, text="цена за ед.:").grid(row=i, column=2, sticky="e", padx=(14, 4))
+            rf = ttk.Frame(f)
+            rf.grid(row=i, column=3, sticky="w")
+            re_ = ttk.Entry(rf, width=14)
+            re_.insert(0, qty(shown))
+            re_.pack(side=tk.LEFT)
+            ttk.Label(rf, text=unit, foreground="#666666").pack(side=tk.LEFT, padx=(4, 6))
+            mk = ttk.Label(rf, text="", width=12)
+            mk.pack(side=tk.LEFT)
+
+            def mark(w=re_, m=mk, skey=sk):
+                v = w.get().strip()
+                if v == "" or num(v) == self.s[skey]:
+                    m.config(text="из настроек", foreground="#666666")
+                else:
+                    m.config(text="своя цена", foreground="#198754")
+
+            def reset(w=re_, skey=sk, m=mark):
+                w.delete(0, tk.END)
+                w.insert(0, qty(self.s[skey]))
+                m()
+                preview()
+
+            ttk.Button(rf, text="↺", width=2, command=reset).pack(side=tk.LEFT, padx=(6, 0))
+            re_.bind("<KeyRelease>", lambda ev, m=mark: (m(), preview()))
+            re_.bind("<FocusOut>", lambda ev, m=mark: (m(), preview()))
+            rents[k] = re_
+            rmarks[k] = mark
+            mark()
+
         base = 4 + len(NUM_FIELDS)
         ttk.Label(f, text="Срок: кол-во").grid(row=base, column=0, sticky="w", pady=2)
         e_tq = ttk.Entry(f, width=10)
@@ -620,12 +691,25 @@ class ToolingCalcDialog(tk.Toplevel):
         t_note.grid(row=base + 1, column=1, columnspan=3, sticky="ew", pady=2)
         prev = ttk.Label(f, text="", foreground="#0a58ca", justify="left")
         prev.grid(row=base + 2, column=0, columnspan=4, sticky="w", pady=8)
+        ttk.Label(f, foreground="#666666", justify="left",
+                  text="Своя цена сохраняется только для этой позиции и в «Настройки» не попадает. "
+                       "↺ — вернуть цену из «Настроек».").grid(
+            row=base + 3, column=0, columnspan=4, sticky="w")
         f.grid_columnconfigure(3, weight=1)
+
+        def collect_rates():
+            out = {}
+            for k, w in rents.items():
+                rk, sk, _u = RATE_OF[k]
+                v = w.get().strip()
+                out[rk] = None if (v == "" or num(v) == self.s[sk]) else num(v)
+            return out
 
         def preview(ev=None):
             tmp = dict(r)
             for k in ents:
                 tmp[k] = num(ents[k].get())
+            tmp.update(collect_rates())
             c = self.calc(tmp)
             prev.config(text="Итого с/с: %s\nС коэфф: %s\nПродажа без НДС: %s\nС НДС: %s" % (
                 money(c["total"]), money(c["total_coef"]), money(c["sale"]), money(c["sale_vat"])))
@@ -633,6 +717,15 @@ class ToolingCalcDialog(tk.Toplevel):
         for e in ents.values():
             e.bind("<KeyRelease>", preview)
         preview()
+
+        def reset_all():
+            for k, w in rents.items():
+                _rk, sk, _u = RATE_OF[k]
+                w.delete(0, tk.END)
+                w.insert(0, qty(self.s[sk]))
+                if k in rmarks:
+                    rmarks[k]()
+            preview()
 
         def save():
             vals = {"number": int(num(e_num.get())), "name": e_name.get().strip(),
@@ -644,6 +737,7 @@ class ToolingCalcDialog(tk.Toplevel):
                     "updated_at": datetime.now().strftime("%d.%m.%Y %H:%M:%S")}
             for k in ents:
                 vals[k] = num(ents[k].get())
+            vals.update(collect_rates())
             self.db.conn.execute("UPDATE tooling_items SET %s WHERE id=?" %
                                  ",".join(k + "=?" for k in vals), list(vals.values()) + [rid])
             self.db.conn.commit()
@@ -656,6 +750,7 @@ class ToolingCalcDialog(tk.Toplevel):
         b = ttk.Frame(win, padding=(12, 0, 12, 12))
         b.pack(fill="x")
         ttk.Button(b, text="Сохранить", command=save).pack(side=tk.LEFT, padx=4)
+        ttk.Button(b, text="Все цены из настроек", command=reset_all).pack(side=tk.LEFT, padx=4)
         ttk.Button(b, text="Отмена", command=win.destroy).pack(side=tk.LEFT, padx=4)
         win.bind("<Escape>", lambda e: win.destroy())
         win.grab_set()
@@ -716,7 +811,10 @@ class ToolingCalcDialog(tk.Toplevel):
                      ("as_h", 18, 19, 7), ("sc_days", 20, 21, 8)]
             for key, cq, cc, srow in pairs:
                 ws.cell(r, cq, num(it[key]))
-                ws.cell(r, cc, "=%s%d*Настройки!$B$%d" % (get_column_letter(cq), r, srow))
+                _rk, _sk, _u = RATE_OF[key]
+                _own = it.get(_rk)
+                _ref = ("Настройки!$B$%d" % srow) if (_own is None or str(_own).strip() == "") else repr(num(_own))
+                ws.cell(r, cc, "=%s%d*%s" % (get_column_letter(cq), r, _ref))
             ws.cell(r, 22, num(it["paint"]))
             ws.cell(r, 23, "=SUM(G{0},I{0},K{0},M{0},O{0},Q{0},S{0},U{0},V{0})".format(r))
             ws.cell(r, 24, "=W%d*Настройки!$B$9" % r)
