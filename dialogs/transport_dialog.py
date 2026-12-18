@@ -1750,7 +1750,7 @@ class TransportDialog(tk.Toplevel):
                     cb.pack(side=tk.LEFT, fill="x", expand=True)
                     if k != "project_name":
                         ttk.Button(fr, text="+", width=2,
-                                   command=lambda kk=k, c=cb: self._plus_into(win, kk, c, r)).pack(side=tk.RIGHT)
+                                   command=lambda kk=k, c=cb: self._plus_into(win, kk, c, ents)).pack(side=tk.RIGHT)
                     ents[k] = cb
                     if k in ("from_org", "to_org"):
                         il = ttk.Label(f, text="", foreground="#666666")
@@ -1814,7 +1814,46 @@ class TransportDialog(tk.Toplevel):
         ttk.Button(b, text="Отмена", command=win.destroy).pack(side=tk.LEFT, padx=4)
         win.bind("<Escape>", lambda e: win.destroy()); win.grab_set()
 
-    def _plus_into(self, win, key, cb, rec):
+    def _cur_org(self, src, side):
+        """Актуальная организация: из комбобокса, иначе из записи."""
+        try:
+            w = src.get(side + "_org")
+        except Exception:
+            w = None
+        if w is not None and hasattr(w, "get") and not isinstance(w, (str, int, float)):
+            try:
+                return str(w.get() or "").strip()
+            except Exception:
+                pass
+        try:
+            return str(src.get(side + "_org") or "").strip()
+        except Exception:
+            return ""
+
+    def _sync_side(self, src, side, fill=True):
+        """Обновить списки адресов/контактов под выбранную организацию."""
+        try:
+            org = self._cur_org(src, side)
+            a = self.addrs(org)
+            c = self.contacts(org)
+            wa = src.get(side + "_addr")
+            wc = src.get(side + "_contact")
+            wp = src.get(side + "_phone")
+            if wa is not None:
+                wa["values"] = a
+            if wc is not None:
+                wc["values"] = [x["name"] for x in c]
+            if fill and a and wa is not None:
+                wa.set(a[0])
+            if fill and c and wc is not None:
+                wc.set(c[0]["name"])
+                if wp is not None and hasattr(wp, "delete"):
+                    wp.delete(0, tk.END)
+                    wp.insert(0, c[0]["phone"] or "")
+        except Exception:
+            pass
+
+    def _plus_into(self, win, key, cb, src):
         if key in DIR_OF:
             v = quick_add(win, self.conn, DIR_OF[key][0], cb.get())
             if v:
@@ -1822,31 +1861,68 @@ class TransportDialog(tk.Toplevel):
                 cb["values"] = ([x["number"] for x in sorted_rows(self.conn, "transport_cars", "number")]
                                 if td == "transport_cars" else names(self.conn, td))
                 cb.set(v)
+                if key in ("from_org", "to_org"):
+                    add_simple(self.conn, "transport_orgs", v)
+                    self._sync_side(src, "from" if key.startswith("from") else "to")
             return
         side = "from" if key.startswith("from") else "to"
-        oid = self.org_id(rec[side + "_org"])
+        org = self._cur_org(src, side)
+        if not org:
+            messagebox.showinfo("Внимание", "Сначала выберите организацию", parent=win)
+            return
+        oid = add_simple(self.conn, "transport_orgs", org)
         if oid is None:
-            messagebox.showinfo("Внимание", "Сначала выберите организацию", parent=win); return
-        w2 = tk.Toplevel(win); w2.title("Новая запись"); w2.geometry("620x210"); w2.transient(win)
-        ttk.Label(w2, text="Адрес:" if key.endswith("_addr") else "ФИО:").pack(padx=10, anchor="w")
-        e1 = ttk.Entry(w2, width=78); e1.pack(padx=10)
+            messagebox.showerror("Ошибка", "Не удалось создать организацию", parent=win)
+            return
+        is_addr = key.endswith("_addr")
+        w2 = tk.Toplevel(win)
+        w2.title("Новый адрес" if is_addr else "Новый контакт")
+        w2.geometry("640x220")
+        w2.transient(win)
+        ttk.Label(w2, text="Организация: " + org, foreground="#0a58ca").pack(padx=10, anchor="w", pady=(8, 0))
+        ttk.Label(w2, text="Адрес:" if is_addr else "ФИО:").pack(padx=10, anchor="w")
+        e1 = ttk.Entry(w2, width=80)
+        e1.pack(padx=10)
         e2 = None
-        if key.endswith("_contact"):
+        if not is_addr:
             ttk.Label(w2, text="Телефон:").pack(padx=10, anchor="w")
-            e2 = ttk.Entry(w2, width=78); e2.pack(padx=10)
+            e2 = ttk.Entry(w2, width=80)
+            e2.pack(padx=10)
 
         def ok2():
             v = e1.get().strip()
-            if not v: return
-            if key.endswith("_addr"):
-                self.conn.execute("INSERT INTO transport_addresses (org_id,address) VALUES (?,?)", (oid, v))
-                cb["values"] = self.addrs(rec[side + "_org"])
+            if not v:
+                return
+            if is_addr:
+                if not self.conn.execute("SELECT id FROM transport_addresses WHERE org_id=? AND address=?",
+                                         (oid, v)).fetchone():
+                    self.conn.execute("INSERT INTO transport_addresses (org_id,address) VALUES (?,?)", (oid, v))
+                self.conn.commit()
+                cb["values"] = self.addrs(org)
+                cb.set(v)
             else:
                 ph = e2.get().strip() if e2 else ""
-                self.conn.execute("INSERT INTO transport_contacts (org_id,name,phone) VALUES (?,?,?)", (oid, v, ph))
-                cb["values"] = [c["name"] for c in self.contacts(rec[side + "_org"])]
-            self.conn.commit(); cb.set(v); w2.destroy()
-        ttk.Button(w2, text="Сохранить", command=ok2).pack(pady=8); w2.grab_set()
+                if not self.conn.execute("SELECT id FROM transport_contacts WHERE org_id=? AND name=?",
+                                         (oid, v)).fetchone():
+                    self.conn.execute("INSERT INTO transport_contacts (org_id,name,phone) VALUES (?,?,?)",
+                                      (oid, v, ph))
+                self.conn.commit()
+                cb["values"] = [c["name"] for c in self.contacts(org)]
+                cb.set(v)
+                wp = src.get(side + "_phone") if hasattr(src, "get") else None
+                if wp is not None and hasattr(wp, "delete"):
+                    wp.delete(0, tk.END)
+                    wp.insert(0, ph)
+            w2.destroy()
+
+        b = ttk.Frame(w2, padding=(10, 8, 10, 10))
+        b.pack(fill="x")
+        ttk.Button(b, text="Сохранить", command=ok2).pack(side=tk.LEFT, padx=4)
+        ttk.Button(b, text="Отмена", command=w2.destroy).pack(side=tk.LEFT, padx=4)
+        w2.bind("<Return>", lambda e: ok2())
+        w2.bind("<Escape>", lambda e: w2.destroy())
+        e1.focus_set()
+        w2.grab_set()
 
     def do_import(self):
         o = find_file("ЗАКАЗ ТРАНСПОРТА.xlsx")
