@@ -81,6 +81,8 @@ class PurchaseSpecTab:
                     continue
                 cols = [str(c).lower() for c in w["columns"]]
                 vals = w.item(sel[-1])["values"]
+                if "payer" in cols:
+                    vals = list(vals)[1:]
                 if not vals:
                     continue
                 try:
@@ -244,10 +246,12 @@ class PurchaseSpecTab:
         ttk.Button(btn_frame, text="Справочник номенклатуры", command=self.open_nomenclature).pack(side=tk.RIGHT, padx=5)
         ttk.Button(btn_frame, text="Справочник поставщиков", command=self.open_suppliers).pack(side=tk.RIGHT, padx=5)
 
-        cols = ("id", "supplier", "description", "total", "currency", "delivery_term",
+        cols = ("payer", "id", "supplier", "description", "total", "currency", "delivery_term",
                 "delivery_unit", "payment_date", "delivery_date", "paid", "received",
                 "delivery_address", "note")
         self.spec_tree = ttk.Treeview(spec_frame, columns=cols, show="headings", height=8)
+        self.spec_tree.heading("payer", text="Плательщик")
+        self.spec_tree.column("payer", width=175, anchor="w")
         self.spec_tree.heading("id", text="№")
         self.spec_tree.heading("supplier", text="Поставщик")
         self.spec_tree.heading("description", text="Описание")
@@ -322,7 +326,7 @@ class PurchaseSpecTab:
         self.items_tree.heading("delivery_term", text="Срок поставки")
         self.items_tree.heading("delivery_unit", text="Ед.")
 
-        self.items_tree.column("id", width=50, anchor="center")
+        self.items_tree.column("id", width=0, minwidth=0, stretch=False)
         self.items_tree.column("number", width=40, anchor="center")
         self.items_tree.column("name", width=250, anchor="w")
         self.items_tree.column("quantity", width=60, anchor="center")
@@ -374,6 +378,11 @@ class PurchaseSpecTab:
         ttk.Button(btn_frame2, text="Сохранить позицию", command=self.save_item).pack(side=tk.LEFT, padx=5)
         ttk.Button(btn_frame2, text="Очистить", command=self.clear_item_form).pack(side=tk.LEFT, padx=5)
 
+        try:
+            from dialogs.pru_inline import install as _pru_install
+            _pru_install(self)
+        except Exception as _e:
+            print("inline:", _e)
         self.load_specs()
 
     def open_nomenclature(self):
@@ -395,6 +404,10 @@ class PurchaseSpecTab:
     # Загрузка таблиц + строка ИТОГО + защиты
     # ==================================================================
     def load_specs(self):
+        from dialogs.pru_inline import payer_get as _pg
+        _proj = getattr(self.app, "current_project", "") or ""
+        def _payer_of(sid):
+            return _pg(self.db_manager.conn, _proj, sid)
         for item in self.spec_tree.get_children():
             self.spec_tree.delete(item)
         if not self.app.current_project:
@@ -429,7 +442,7 @@ class PurchaseSpecTab:
                 desc = "ИТОГО позиций: 0"
                 total_str = ""
                 cur_str = ""
-            return ("", "ИТОГО:", desc, total_str, cur_str,
+            return ("", "", "ИТОГО:", desc, total_str, cur_str,
                     "", "", "", "", "", "", "", "")
 
         # ЕДИНСТВЕННАЯ строка ИТОГО — СВЕРХУ таблицы
@@ -439,7 +452,7 @@ class PurchaseSpecTab:
             paid_mark = "✓" if spec['fully_paid'] else ""
             received_mark = "✓" if spec['received'] else ""
             self.spec_tree.insert("", tk.END, values=(
-                spec['id'], spec['supplier'] or "", spec['name'] or "",
+                _payer_of(spec['id']), spec['id'], spec['supplier'] or "", spec['name'] or "",
                 spec['total'] or 0, spec['currency'] or "",
                 spec['delivery_term'] or 0, spec['delivery_unit'] or "",
                 spec['payment_date'] or "", spec['delivery_date'] or "",
@@ -457,7 +470,7 @@ class PurchaseSpecTab:
         if self._is_total_row(selected[0]):
             return
         values = self.spec_tree.item(selected[0])['values']
-        self.current_spec_id = values[0]
+        self.current_spec_id = values[1]
         self.app.current_purchase_spec_id = self.current_spec_id
         self.load_purchase_spec_items()
 
@@ -469,8 +482,8 @@ class PurchaseSpecTab:
         if self._is_total_row(selected[0]):
             return
         values = self.spec_tree.item(selected[0])['values']
-        spec_id = values[0]
-        total_amount = values[3]
+        spec_id = values[1]
+        total_amount = values[4]
         try:
             total_amount = float(total_amount)
         except (TypeError, ValueError):

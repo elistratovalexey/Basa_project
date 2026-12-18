@@ -5,6 +5,52 @@ import re
 import tkinter as tk
 from tkinter import ttk, messagebox, filedialog
 from datetime import datetime, date
+def _suppliers(db):
+    out = []
+    for m in ("get_suppliers", "get_all_suppliers"):
+        fn = getattr(db, m, None)
+        if callable(fn):
+            try:
+                for r in fn():
+                    d = dict(r)
+                    v = d.get("name") or d.get("supplier") or ""
+                    if v:
+                        out.append(str(v))
+                if out:
+                    return sorted(set(out))
+            except Exception:
+                pass
+    for t in ("suppliers", "purchase_suppliers"):
+        try:
+            out += [r[0] for r in db.conn.execute("SELECT name FROM %s ORDER BY name" % t) if r[0]]
+        except Exception:
+            pass
+    try:
+        out += [r[0] for r in db.conn.execute(
+            "SELECT DISTINCT supplier FROM purchase_specifications WHERE IFNULL(supplier,'')<>''")]
+    except Exception:
+        pass
+    return sorted(set(out))
+
+
+def _projects(db):
+    fn = getattr(db, "get_projects", None)
+    if callable(fn):
+        try:
+            return sorted({str(dict(r).get("name") or "") for r in fn()} - {""})
+        except Exception:
+            pass
+    try:
+        return [r[0] for r in db.conn.execute("SELECT name FROM projects ORDER BY name") if r[0]]
+    except Exception:
+        return []
+
+
+def _genitive(fio):
+    parts = str(fio or "").split()
+    if parts and re.search(r"(ов|ев|ёв|ин|ын)$", parts[0], re.I):
+        parts[0] = parts[0] + "а"
+    return " ".join(parts)
 
 NL = chr(10)
 DFMT = "%d-%m-%y"
@@ -114,7 +160,7 @@ def build_zrs_xlsx(path, r):
     wb = openpyxl.Workbook()
     ws = wb.active
     ws.title = "Лист1"
-    ws["A1"] = "от " + (r.get("author") or "")
+    ws["A1"] = "от " + _genitive(r.get("author") or "")
     heads = ["ответственный", "контрагент", "наименование платежа", "сумма", "дата оплаты", "комментарий"]
     for i, h in enumerate(heads):
         c = ws.cell(1, 3 + i, h)
@@ -147,7 +193,7 @@ def build_zrs_xlsx(path, r):
         n = max(1, len(text) // 110 + text.count("\n") + 1)
         ws.row_dimensions[row].height = max(18, 15 * n)
     ws.cell(10, 1).font = Font(bold=True)
-    sign = "СОГЛАСОВАНО:" + " " * 45 + "НЕ СОГЛАСОВАНО:"
+    sign = "СОГЛАСОВАНО:" + " " * 77 + "НЕ СОГЛАСОВАНО:"
     if (r.get("approved") or "").upper().startswith("СОГЛАС") and r.get("approved_by"):
         sign = "СОГЛАСОВАНО: " + r["approved_by"] + " " * 25 + "НЕ СОГЛАСОВАНО:"
     ws.cell(24, 1, sign)
@@ -296,9 +342,9 @@ class ZrsDialog(tk.Toplevel):
         rid = int(row)
         r = self.get(rid)
         opts = {"approved": STATES, "responsible": uniq(self.conn, "responsible"),
-                "counterparty": uniq(self.conn, "counterparty"),
+                "counterparty": _suppliers(self.db),
                 "author": uniq(self.conn, "author"),
-                "project_name": uniq(self.conn, "project_name"),
+                "project_name": _projects(self.db),
                 "payment_name": uniq(self.conn, "payment_name")}
         if key in opts and opts[key]:
             fr = ttk.Frame(self.tree); fr.place(x=x, y=y, width=w, height=h)
@@ -345,7 +391,7 @@ class ZrsDialog(tk.Toplevel):
         self.conn.execute("""INSERT INTO zrs_requests
             (num,req_date,project_name,author,to_whom,responsible,payment_name,pay_date,approved,decision,updated_at)
             VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
-            (n, TODAY(), self.project, who[0] if who else "Елистратов А.И",
+            (n, TODAY(), self.project, "Елистратов А.И",
              "руководителя проектов\nруководителю отдела Кудрявицкому А.Е.",
              resp[0] if resp else "Елистратов", "Новый платёж", TODAY(),
              "На согласовании", "Предлагаю оплатить",
@@ -391,8 +437,8 @@ class ZrsDialog(tk.Toplevel):
         for i, (k, lab) in enumerate(base):
             ttk.Label(f1, text=lab + ":").grid(row=i, column=0, sticky="w", pady=3)
             opts = {"author": uniq(self.conn, "author"), "responsible": uniq(self.conn, "responsible"),
-                    "counterparty": uniq(self.conn, "counterparty"),
-                    "project_name": uniq(self.conn, "project_name"),
+                    "counterparty": _suppliers(self.db),
+                    "project_name": _projects(self.db),
                     "payment_name": uniq(self.conn, "payment_name")}
             if k in opts and opts[k]:
                 w = ttk.Combobox(f1, values=opts[k], width=58)

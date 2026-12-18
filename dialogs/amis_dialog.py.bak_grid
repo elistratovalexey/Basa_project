@@ -1,0 +1,894 @@
+# -*- coding: utf-8 -*-
+"""ОТВЕЗ в АМИС: рейсы и номенклатура, связь по дате, импорт, печать в Word."""
+import os
+import re
+import zipfile
+import tkinter as tk
+from tkinter import ttk, messagebox, filedialog
+from datetime import datetime, date
+
+NL = chr(10)
+DFMT = "%d-%m-%y"
+MONTHS = {"jan": 1, "feb": 2, "mar": 3, "apr": 4, "may": 5, "jun": 6,
+          "jul": 7, "aug": 8, "sep": 9, "oct": 10, "nov": 11, "dec": 12}
+
+
+def TODAY():
+    return date.today().strftime(DFMT)
+
+
+def num(v, d=0.0):
+    try:
+        return float(str(v).replace(" ", "").replace("\u00a0", "").replace(",", "."))
+    except (TypeError, ValueError):
+        return d
+
+
+def fmt(v):
+    f = num(v)
+    return str(int(f)) if f == int(f) else ("%g" % f)
+
+
+def pdate(v):
+    if v is None or v == "":
+        return ""
+    if isinstance(v, datetime):
+        return v.strftime(DFMT)
+    if isinstance(v, date):
+        return v.strftime(DFMT)
+    s = str(v).strip()
+    if not s:
+        return ""
+    for f in (DFMT, "%d.%m.%Y", "%d.%m.%y", "%Y-%m-%d %H:%M:%S", "%Y-%m-%d",
+              "%m/%d/%y", "%m/%d/%Y", "%d/%m/%Y", "%d-%b-%y", "%d-%b-%Y"):
+        try:
+            return datetime.strptime(s, f).strftime(DFMT)
+        except ValueError:
+            pass
+    m = re.match(r"^(\d{1,2})[-/ ]([A-Za-z]{3})[-/ ](\d{2,4})$", s)
+    if m and m.group(2).lower() in MONTHS:
+        y = int(m.group(3))
+        if y < 100:
+            y += 2000
+        try:
+            return date(y, MONTHS[m.group(2).lower()], int(m.group(1))).strftime(DFMT)
+        except ValueError:
+            return s
+    return s
+
+
+def cols_of(conn, t):
+    try:
+        return {r[1] for r in conn.execute("PRAGMA table_info(%s)" % t)}
+    except Exception:
+        return set()
+
+
+def pick(cols, *names):
+    for n in names:
+        if n in cols:
+            return n
+    return None
+
+
+SCHEMA = [
+    ("amis_trips", """trip_date TEXT DEFAULT '', comment TEXT DEFAULT '',
+        brought_by TEXT DEFAULT '', received_by TEXT DEFAULT '', document TEXT DEFAULT '',
+        project_name TEXT DEFAULT '', updated_at TEXT DEFAULT ''"""),
+    ("amis_items", """trip_date TEXT DEFAULT '', project_name TEXT DEFAULT '',
+        article TEXT DEFAULT '', name TEXT DEFAULT '', qty REAL DEFAULT 0,
+        written_off INTEGER DEFAULT 0, supplier TEXT DEFAULT '', manufacturer TEXT DEFAULT '',
+        source TEXT DEFAULT '', source_id INTEGER DEFAULT 0, updated_at TEXT DEFAULT ''"""),
+]
+
+TCOLS = [("id", "Код", 55), ("trip_date", "Дата", 88), ("brought_by", "Привез", 210),
+         ("received_by", "Получил", 200), ("document", "Документ", 150),
+         ("comment", "Комментарий", 460)]
+ICOLS = [("id", "Код", 55), ("trip_date", "Дата", 88), ("project_name", "Проект", 175),
+         ("article", "Артикул", 165), ("name", "Наименование", 380),
+         ("qty", "Кол-во", 72), ("written_off", "Списан", 70),
+         ("supplier", "Поставщик", 235), ("manufacturer", "Производитель", 140)]
+TEDIT = {"trip_date", "brought_by", "received_by", "document", "comment", "project_name"}
+IEDIT = {"trip_date", "project_name", "article", "name", "qty", "written_off",
+         "supplier", "manufacturer"}
+
+
+def ensure(conn):
+    for t, c in SCHEMA:
+        conn.execute("CREATE TABLE IF NOT EXISTS %s (id INTEGER PRIMARY KEY AUTOINCREMENT, %s)" % (t, c))
+    conn.commit()
+    n = 0
+    for r in conn.execute("SELECT id,trip_date FROM amis_trips").fetchall():
+        d = pdate(r["trip_date"])
+        if d != r["trip_date"]:
+            conn.execute("UPDATE amis_trips SET trip_date=? WHERE id=?", (d, r["id"])); n += 1
+    for r in conn.execute("SELECT id,trip_date FROM amis_items").fetchall():
+        d = pdate(r["trip_date"])
+        if d != r["trip_date"]:
+            conn.execute("UPDATE amis_items SET trip_date=? WHERE id=?", (d, r["id"])); n += 1
+    if n:
+        conn.commit()
+    return n
+
+
+def rows(conn, table, where="", args=(), order="id"):
+    sql = "SELECT * FROM %s" % table
+    if where:
+        sql += " WHERE " + where
+    return [dict(r) for r in conn.execute(sql + " ORDER BY " + order, args)]
+
+
+def distinct(conn, table, col):
+    if not cols_of(conn, table):
+        return []
+    out = []
+    for r in conn.execute("SELECT DISTINCT %s v FROM %s WHERE %s IS NOT NULL AND %s!='' ORDER BY v" %
+                          (col, table, col, col)):
+        v = (r["v"] or "").strip()
+        if v and v not in out:
+            out.append(v)
+    return out
+
+
+def find_file(name):
+    home = os.path.expanduser("~")
+    dirs = [r"F:\Basa_project", os.getcwd(),
+            os.path.join(home, "Downloads"), os.path.join(home, "Загрузки"),
+            os.path.join(home, "Desktop"), os.path.join(home, "Рабочий стол"),
+            os.path.join(home, "Documents"), os.path.join(home, "Документы"),
+            os.path.join(home, "OneDrive", "Desktop"), os.environ.get("TEMP", "")]
+    for d in dirs:
+        if d and os.path.isfile(os.path.join(d, name)):
+            return os.path.join(d, name)
+    for d in dirs[2:9]:
+        if not d or not os.path.isdir(d):
+            continue
+        base = d.rstrip(os.sep).count(os.sep)
+        for root, subs, files in os.walk(d):
+            if name in files:
+                return os.path.join(root, name)
+            if root.count(os.sep) - base >= 2:
+                subs[:] = []
+    return None
+
+
+def import_excel(conn, trips_path, items_path, log=print):
+    import openpyxl
+    ensure(conn)
+    nt = ni = 0
+    if trips_path and os.path.isfile(trips_path):
+        ws = openpyxl.load_workbook(trips_path, data_only=True).worksheets[0]
+        for row in ws.values:
+            c = [("" if x is None else str(x).strip()) for x in row]
+            if not c or not c[0] or c[0].lower() == "код":
+                continue
+            try:
+                code = int(num(c[0]))
+            except Exception:
+                continue
+            g = lambda i: c[i] if i < len(c) else ""
+            rec = {"trip_date": pdate(g(1)), "comment": g(2), "brought_by": g(3),
+                   "received_by": g(4), "document": g(5),
+                   "updated_at": datetime.now().strftime("%d.%m.%Y %H:%M:%S")}
+            if conn.execute("SELECT id FROM amis_trips WHERE id=?", (code,)).fetchone():
+                conn.execute("UPDATE amis_trips SET %s WHERE id=?" % ",".join(
+                    k + "=?" for k in rec), list(rec.values()) + [code])
+            else:
+                k = ["id"] + list(rec)
+                conn.execute("INSERT INTO amis_trips (%s) VALUES (%s)" % (
+                    ",".join(k), ",".join("?" for _ in k)), [code] + list(rec.values()))
+            nt += 1
+        conn.commit()
+        log("рейсов: %d" % nt)
+    if items_path and os.path.isfile(items_path):
+        ws = openpyxl.load_workbook(items_path, data_only=True).worksheets[0]
+        for row in ws.values:
+            c = [("" if x is None else str(x).strip()) for x in row]
+            if len(c) < 5 or not c[0] or c[0].lower() == "код":
+                continue
+            try:
+                code = int(num(c[0]))
+            except Exception:
+                continue
+            g = lambda i: c[i] if i < len(c) else ""
+            wo = 1 if g(6).strip().upper() in ("TRUE", "1", "ДА", "YES", "ИСТИНА") else 0
+            rec = {"trip_date": pdate(g(1)), "project_name": g(2), "article": g(3),
+                   "name": g(4), "qty": num(g(5)), "written_off": wo,
+                   "supplier": g(7), "manufacturer": g(8), "source": "excel", "source_id": 0,
+                   "updated_at": datetime.now().strftime("%d.%m.%Y %H:%M:%S")}
+            if conn.execute("SELECT id FROM amis_items WHERE id=?", (code,)).fetchone():
+                conn.execute("UPDATE amis_items SET %s WHERE id=?" % ",".join(
+                    k + "=?" for k in rec), list(rec.values()) + [code])
+            else:
+                k = ["id"] + list(rec)
+                conn.execute("INSERT INTO amis_items (%s) VALUES (%s)" % (
+                    ",".join(k), ",".join("?" for _ in k)), [code] + list(rec.values()))
+            ni += 1
+        conn.commit()
+        log("позиций: %d" % ni)
+    return nt, ni
+
+
+# ======================= Word =======================
+WNS = ('xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" '
+       'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"')
+
+
+def _esc(s):
+    return (str("" if s is None else s).replace("&", "&amp;").replace("<", "&lt;")
+            .replace(">", "&gt;").replace('"', "&quot;"))
+
+
+def _run(t, bold=False, size=20):
+    rpr = '<w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial" w:cs="Arial"/>'
+    if bold:
+        rpr += "<w:b/>"
+    rpr += '<w:sz w:val="%d"/><w:szCs w:val="%d"/></w:rPr>' % (size, size)
+    out = ""
+    for i, x in enumerate(str(t).split("\n")):
+        if i:
+            out += "<w:br/>"
+        out += '<w:t xml:space="preserve">%s</w:t>' % _esc(x)
+    return "<w:r>%s%s</w:r>" % (rpr, out)
+
+
+def _para(t="", bold=False, size=20, align=None, before=0, after=40):
+    p = "<w:pPr>"
+    if align:
+        p += '<w:jc w:val="%s"/>' % align
+    p += '<w:spacing w:before="%d" w:after="%d"/></w:pPr>' % (before, after)
+    return "<w:p>%s%s</w:p>" % (p, _run(t, bold, size) if t != "" else "")
+
+
+def _table(data, widths, borders=False, header=False):
+    grid = "".join('<w:gridCol w:w="%d"/>' % w for w in widths)
+    b = ""
+    if borders:
+        b = "<w:tblBorders>" + "".join(
+            '<w:%s w:val="single" w:sz="6" w:space="0" w:color="808080"/>' % k
+            for k in ("top", "left", "bottom", "right", "insideH", "insideV")) + "</w:tblBorders>"
+    pr = '<w:tblPr><w:tblW w:w="0" w:type="auto"/>%s<w:tblLayout w:type="fixed"/></w:tblPr>' % b
+    trs = ""
+    for ri, row in enumerate(data):
+        tcs = ""
+        for ci, v in enumerate(row):
+            w = widths[ci] if ci < len(widths) else widths[-1]
+            hd = header and ri == 0
+            tp = '<w:tcPr><w:tcW w:w="%d" w:type="dxa"/>' % w
+            if hd:
+                tp += '<w:shd w:val="clear" w:color="auto" w:fill="EFEFEF"/>'
+            tp += '<w:vAlign w:val="center"/></w:tcPr>'
+            tcs += "<w:tc>%s%s</w:tc>" % (tp, _para(v, hd, 18, "center" if hd else None, after=20))
+        trs += "<w:tr>%s</w:tr>" % tcs
+    return "<w:tbl>%s%s%s</w:tbl>" % (pr, grid, trs)
+
+
+def build_amis_docx(path, trip, items):
+    body = [_para("ОТВЕЗ В АМИС", bold=True, size=32, align="center", after=180)]
+    body.append(_table([("Код", trip.get("id")), ("Дата", trip.get("trip_date")),
+                        ("Привез", trip.get("brought_by")), ("Получил", trip.get("received_by")),
+                        ("Документ", trip.get("document")),
+                        ("Проект", trip.get("project_name") or "—")], [2400, 7100]))
+    if trip.get("comment"):
+        body.append(_para("Комментарий", bold=True, size=22, before=140, after=40))
+        body.append(_para(trip.get("comment"), size=20))
+    body.append(_para("НОМЕНКЛАТУРА", bold=True, size=24, before=180, after=60))
+    data = [["Проект", "Артикул", "Наименование", "Кол-во", "Списан", "Поставщик", "Производитель"]]
+    tq = 0.0
+    nw = 0
+    for it in items:
+        tq += num(it.get("qty"))
+        if it.get("written_off"):
+            nw += 1
+        data.append([it.get("project_name"), it.get("article"), it.get("name"),
+                     fmt(it.get("qty")), "да" if it.get("written_off") else "нет",
+                     it.get("supplier"), it.get("manufacturer")])
+    if len(data) == 1:
+        data.append(["— позиций нет —", "", "", "", "", "", ""])
+    body.append(_table(data, [1500, 1400, 3000, 700, 700, 1600, 1100], borders=True, header=True))
+    body.append(_para("Итого: позиций %d · количество %s · списано %d" % (len(items), fmt(tq), nw),
+                      bold=True, size=20, before=120))
+    body.append(_para("Подпись привёз: ____________________    Подпись получил: ____________________",
+                      size=20, before=280))
+    sect = ('<w:sectPr><w:footerReference w:type="default" r:id="rId2"/>'
+            '<w:pgSz w:w="16838" w:h="11906" w:orient="landscape"/>'
+            '<w:pgMar w:top="720" w:right="720" w:bottom="720" w:left="850" '
+            'w:header="708" w:footer="708" w:gutter="0"/></w:sectPr>')
+    doc = ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+           '<w:document %s><w:body>%s%s</w:body></w:document>' % (WNS, "".join(body), sect))
+    ct = ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+          '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+          '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+          '<Default Extension="xml" ContentType="application/xml"/>'
+          '<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>'
+          '<Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/>'
+          '<Override PartName="/word/footer1.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.footer+xml"/>'
+          '</Types>')
+    rels = ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>'
+            '</Relationships>')
+    dr = ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+          '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+          '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>'
+          '<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/footer" Target="footer1.xml"/>'
+          '</Relationships>')
+    st = ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+          '<w:styles %s><w:docDefaults><w:rPrDefault><w:rPr>'
+          '<w:rFonts w:ascii="Arial" w:hAnsi="Arial" w:cs="Arial"/>'
+          '<w:sz w:val="20"/><w:szCs w:val="20"/></w:rPr></w:rPrDefault>'
+          '<w:pPrDefault><w:pPr><w:spacing w:after="40" w:line="240" w:lineRule="auto"/>'
+          '</w:pPr></w:pPrDefault></w:docDefaults>'
+          '<w:style w:type="paragraph" w:default="1" w:styleId="Normal">'
+          '<w:name w:val="Normal"/><w:qFormat/></w:style></w:styles>' % WNS)
+    ft = ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+          '<w:ftr %s><w:p><w:pPr><w:jc w:val="right"/></w:pPr>'
+          '<w:r><w:t xml:space="preserve">Стр. </w:t></w:r>'
+          '<w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText>PAGE</w:instrText></w:r>'
+          '<w:r><w:fldChar w:fldCharType="end"/></w:r>'
+          '<w:r><w:t xml:space="preserve"> из </w:t></w:r>'
+          '<w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText>NUMPAGES</w:instrText></w:r>'
+          '<w:r><w:fldChar w:fldCharType="end"/></w:r></w:p></w:ftr>' % WNS)
+    with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
+        z.writestr("[Content_Types].xml", ct)
+        z.writestr("_rels/.rels", rels)
+        z.writestr("word/document.xml", doc)
+        z.writestr("word/_rels/document.xml.rels", dr)
+        z.writestr("word/styles.xml", st)
+        z.writestr("word/footer1.xml", ft)
+    return path
+
+
+# ======================= выбор из Закупок / Заказов =======================
+class SourcePicker(tk.Toplevel):
+    def __init__(self, parent, conn, trip_date, on_add):
+        super().__init__(parent)
+        self.conn, self.trip_date, self.on_add = conn, trip_date, on_add
+        self.title("Подтянуть позиции · дата рейса " + (trip_date or "—"))
+        self.geometry("1280x680")
+        self.transient(parent)
+        nb = ttk.Notebook(self); nb.pack(fill="both", expand=True, padx=10, pady=8)
+        self.views = {}
+        for key, title in (("purchase", "Закупки Россия"), ("orders", "Заказы")):
+            f = ttk.Frame(nb, padding=8); nb.add(f, text="  " + title + "  ")
+            bar = ttk.Frame(f); bar.pack(fill="x")
+            ttk.Label(bar, text="Поиск:").pack(side=tk.LEFT)
+            e = ttk.Entry(bar, width=42); e.pack(side=tk.LEFT, padx=6)
+            lbl = ttk.Label(bar, text="", foreground="#0a58ca"); lbl.pack(side=tk.RIGHT)
+            cols = [("proj", "Проект", 170), ("party", "Поставщик / Производитель", 230),
+                    ("article", "Артикул", 165), ("name", "Наименование", 400),
+                    ("qty", "Кол-во", 75), ("doc", "Документ", 160)]
+            tv = ttk.Treeview(f, columns=[c[0] for c in cols], show="headings",
+                              height=16, selectmode="extended")
+            for k, t, w in cols:
+                tv.heading(k, text=t); tv.column(k, width=w, anchor="e" if k == "qty" else "w")
+            vs = ttk.Scrollbar(f, orient=tk.VERTICAL, command=tv.yview)
+            tv.configure(yscroll=vs.set)
+            tv.pack(side=tk.LEFT, fill="both", expand=True, pady=6)
+            vs.pack(side=tk.RIGHT, fill="y")
+            e.bind("<KeyRelease>", lambda ev, k=key: self.fill(k))
+            self.views[key] = {"tv": tv, "e": e, "lbl": lbl, "data": []}
+            self.load(key)
+            self.fill(key)
+        bot = ttk.Frame(self, padding=(10, 0, 10, 10)); bot.pack(fill="x")
+        ttk.Button(bot, text="Добавить выбранные в рейс", command=self.add).pack(side=tk.LEFT, padx=4)
+        ttk.Label(bot, foreground="gray",
+                  text="Ctrl+клик — несколько строк").pack(side=tk.LEFT, padx=10)
+        ttk.Button(bot, text="Закрыть", command=self.destroy).pack(side=tk.RIGHT)
+        self.bind("<Escape>", lambda e: self.destroy())
+        self.grab_set()
+
+    def load(self, key):
+        c = self.conn
+        out = []
+        if key == "purchase":
+            ic = cols_of(c, "purchase_spec_items")
+            sc = cols_of(c, "purchase_specifications")
+            if ic and sc:
+                a = pick(ic, "article", "art", "articul", "code") or "''"
+                n = pick(ic, "name", "nomenclature", "title") or "''"
+                q = pick(ic, "quantity", "qty", "count") or "0"
+                sup = pick(sc, "supplier") or "''"
+                pid = pick(sc, "project_id")
+                proj = "IFNULL((SELECT name FROM projects WHERE id=s.%s),'')" % pid if pid else "''"
+                doc = "s.id"
+                sql = ("SELECT i.id id, %s proj, s.%s party, i.%s article, i.%s name, "
+                       "i.%s qty, %s doc FROM purchase_spec_items i "
+                       "JOIN purchase_specifications s ON s.id=i.spec_id ORDER BY i.id DESC"
+                       % (proj, sup, a, n, q, doc))
+                try:
+                    for r in c.execute(sql):
+                        d = dict(r)
+                        out.append({"proj": d["proj"], "party": d["party"], "article": d["article"],
+                                    "name": d["name"], "qty": num(d["qty"]),
+                                    "doc": "Счёт №%s" % d["doc"], "supplier": d["party"],
+                                    "manufacturer": "", "source": "purchase", "id": d["id"]})
+                except Exception:
+                    pass
+        else:
+            oc = cols_of(c, "orders")
+            if oc:
+                a = pick(oc, "article", "art") or "''"
+                n = pick(oc, "name", "nomenclature") or "''"
+                q = pick(oc, "quantity", "qty") or "0"
+                m = pick(oc, "manufacturer") or "''"
+                p = pick(oc, "project_name") or "''"
+                sup = pick(oc, "supplier") or "''"
+                b = pick(oc, "order_batch_id")
+                doc = ("'Заказ №'||%s" % b) if b else "''"
+                sql = ("SELECT id, %s proj, %s party, %s article, %s name, %s qty, %s doc, "
+                       "%s sup, %s man FROM orders ORDER BY id DESC" % (p, m, a, n, q, doc, sup, m))
+                try:
+                    for r in c.execute(sql):
+                        d = dict(r)
+                        out.append({"proj": d["proj"], "party": d["party"], "article": d["article"],
+                                    "name": d["name"], "qty": num(d["qty"]), "doc": d["doc"],
+                                    "supplier": d["sup"], "manufacturer": d["man"],
+                                    "source": "orders", "id": d["id"]})
+                except Exception:
+                    pass
+        self.views[key]["data"] = out
+
+    def fill(self, key):
+        v = self.views[key]
+        tv = v["tv"]
+        for i in tv.get_children():
+            tv.delete(i)
+        q = (v["e"].get() or "").lower()
+        n = 0
+        for i, d in enumerate(v["data"]):
+            if q and q not in " ".join(str(x) for x in d.values()).lower():
+                continue
+            tv.insert("", tk.END, iid=str(i), values=(d["proj"], d["party"], d["article"],
+                                                      d["name"], fmt(d["qty"]), d["doc"]))
+            n += 1
+        v["lbl"].config(text="строк: %d" % n)
+
+    def add(self):
+        total = 0
+        for key, v in self.views.items():
+            for iid in v["tv"].selection():
+                d = v["data"][int(iid)]
+                self.on_add(d)
+                total += 1
+        if total:
+            messagebox.showinfo("Готово", "Добавлено позиций: %d" % total, parent=self)
+            self.destroy()
+        else:
+            messagebox.showwarning("Внимание", "Выберите строки (Ctrl+клик)", parent=self)
+
+
+# ======================= главное окно =======================
+class AmisDialog(tk.Toplevel):
+    def __init__(self, parent, db, project="", app=None):
+        super().__init__(parent)
+        self.db, self.conn, self.project, self.app = db, db.conn, project or "", app
+        self.title("ОТВЕЗ в АМИС")
+        self.geometry("1660x880"); self.transient(parent)
+        ensure(self.conn)
+        self._ed = None
+        self._tid = None
+        st = ttk.Style(self)
+        st.configure("Am.Treeview", rowheight=26)
+        st.configure("Am.Treeview.Heading", padding=(6, 8, 6, 8), font=("Arial", 9, "bold"))
+
+        bar = ttk.Frame(self, padding=(10, 8)); bar.pack(fill="x")
+        for t, c in (("Добавить рейс", self.add_trip), ("Редактировать", self.edit_trip),
+                     ("Распечатать", self.print_trip), ("Дублировать", self.dup_trip),
+                     ("Удалить рейс", self.del_trip),
+                     ("Из Закупок Россия / Заказов", self.from_source),
+                     ("Добавить позицию", self.add_item), ("Удалить позицию", self.del_item),
+                     ("Импорт Excel", self.do_import), ("Экспорт", self.export)):
+            ttk.Button(bar, text=t, command=c).pack(side=tk.LEFT, padx=2)
+        self.lbl = ttk.Label(bar, text="", foreground="#0a58ca"); self.lbl.pack(side=tk.RIGHT)
+
+        top = ttk.LabelFrame(self, text="Рейсы · двойной клик по ячейке — правка · даты дд-мм-гг", padding=6)
+        top.pack(fill="both", expand=True, padx=10, pady=4)
+        self.tree = ttk.Treeview(top, columns=[c[0] for c in TCOLS], show="headings",
+                                 height=11, style="Am.Treeview")
+        for k, t, w in TCOLS:
+            self.tree.heading(k, text=t); self.tree.column(k, width=w, anchor="w")
+        vs = ttk.Scrollbar(top, orient=tk.VERTICAL, command=self.tree.yview)
+        hs = ttk.Scrollbar(top, orient=tk.HORIZONTAL, command=self.tree.xview)
+        self.tree.configure(yscroll=vs.set, xscroll=hs.set)
+        self.tree.grid(row=0, column=0, sticky="nsew")
+        vs.grid(row=0, column=1, sticky="ns"); hs.grid(row=1, column=0, sticky="ew")
+        top.grid_rowconfigure(0, weight=1); top.grid_columnconfigure(0, weight=1)
+        self.tree.bind("<Double-1>", lambda e: self.cell(self.tree, TCOLS, "amis_trips", TEDIT, e))
+        self.tree.bind("<<TreeviewSelect>>", self.pick)
+        self.tree.bind("<Return>", lambda e: self.edit_trip())
+
+        self.bot = ttk.LabelFrame(self, text="Номенклатура — связь по ДАТЕ", padding=6)
+        self.bot.pack(fill="both", expand=True, padx=10, pady=4)
+        bb = ttk.Frame(self.bot); bb.pack(fill="x")
+        self.v_all = tk.BooleanVar(value=False)
+        ttk.Checkbutton(bb, text="Показать все позиции (без фильтра по дате)", variable=self.v_all,
+                        command=self.reload_items).pack(side=tk.LEFT)
+        self.sum = ttk.Label(bb, text="", foreground="#0a58ca"); self.sum.pack(side=tk.RIGHT)
+        self.itree = ttk.Treeview(self.bot, columns=[c[0] for c in ICOLS], show="headings",
+                                  height=10, style="Am.Treeview")
+        for k, t, w in ICOLS:
+            self.itree.heading(k, text=t)
+            self.itree.column(k, width=w, anchor="e" if k == "qty" else "w")
+        vs2 = ttk.Scrollbar(self.bot, orient=tk.VERTICAL, command=self.itree.yview)
+        hs2 = ttk.Scrollbar(self.bot, orient=tk.HORIZONTAL, command=self.itree.xview)
+        self.itree.configure(yscroll=vs2.set, xscroll=hs2.set)
+        self.itree.grid(row=1, column=0, sticky="nsew")
+        vs2.grid(row=1, column=1, sticky="ns"); hs2.grid(row=2, column=0, sticky="ew")
+        self.bot.grid_rowconfigure(1, weight=1); self.bot.grid_columnconfigure(0, weight=1)
+        self.itree.tag_configure("wo", background="#e8f0fe")
+        self.itree.bind("<Double-1>", lambda e: self.cell(self.itree, ICOLS, "amis_items", IEDIT, e))
+
+        foot = ttk.Frame(self, padding=(10, 2, 10, 8)); foot.pack(fill="x")
+        self.detail = ttk.Label(foot, text="", foreground="#333333"); self.detail.pack(side=tk.LEFT)
+        ttk.Button(foot, text="Закрыть", command=self.destroy).pack(side=tk.RIGHT)
+        self.bind("<Escape>", lambda e: self.destroy())
+        self.reload(); self.update_idletasks()
+        try: self.grab_set()
+        except tk.TclError: pass
+
+    # ---------- данные ----------
+    def trips(self):
+        return rows(self.conn, "amis_trips", order="trip_date DESC, id DESC")
+
+    def trip(self, tid):
+        r = self.conn.execute("SELECT * FROM amis_trips WHERE id=?", (tid,)).fetchone()
+        return dict(r) if r else None
+
+    def cur_date(self):
+        t = self.trip(self._tid) if self._tid else None
+        return (t or {}).get("trip_date") or ""
+
+    def items(self):
+        if self.v_all.get() or not self.cur_date():
+            return rows(self.conn, "amis_items", order="id")
+        return rows(self.conn, "amis_items", "trip_date=?", (self.cur_date(),))
+
+    def reload(self):
+        self.kill()
+        for i in self.tree.get_children():
+            self.tree.delete(i)
+        data = self.trips()
+        for r in data:
+            self.tree.insert("", tk.END, iid=str(r["id"]), values=[
+                r["id"], pdate(r["trip_date"]), r["brought_by"], r["received_by"],
+                r["document"], r["comment"]])
+        self.lbl.config(text="рейсов: %d · позиций: %d" % (
+            len(data), self.conn.execute("SELECT COUNT(*) c FROM amis_items").fetchone()["c"]))
+        if self._tid and self.tree.exists(str(self._tid)):
+            self.tree.selection_set(str(self._tid))
+        elif data:
+            self._tid = data[0]["id"]
+            self.tree.selection_set(str(self._tid))
+        self.reload_items()
+
+    def reload_items(self):
+        for i in self.itree.get_children():
+            self.itree.delete(i)
+        d = self.cur_date()
+        self.bot.config(text="Номенклатура рейса за %s — связь по ДАТЕ" % (d or "—"))
+        rs = self.items()
+        tq = 0.0
+        nw = 0
+        for r in rs:
+            self.itree.insert("", tk.END, iid=str(r["id"]), values=[
+                r["id"], pdate(r["trip_date"]), r["project_name"], r["article"], r["name"],
+                fmt(r["qty"]), "да" if r["written_off"] else "нет",
+                r["supplier"], r["manufacturer"]],
+                tags=("wo",) if r["written_off"] else ())
+            tq += num(r["qty"])
+            nw += 1 if r["written_off"] else 0
+        self.sum.config(text="позиций: %d · количество: %s · списано: %d" % (len(rs), fmt(tq), nw))
+        t = self.trip(self._tid) if self._tid else None
+        if t:
+            self.detail.config(text="Код %s · %s · привёз %s · получил %s" % (
+                t["id"], pdate(t["trip_date"]), t["brought_by"] or "—", t["received_by"] or "—"))
+        else:
+            self.detail.config(text="")
+
+    def pick(self, e=None):
+        s = self.tree.selection()
+        self._tid = int(s[0]) if s else None
+        self.reload_items()
+
+    def upd(self, table, rid, field, value):
+        self.conn.execute("UPDATE %s SET %s=?, updated_at=? WHERE id=?" % (table, field),
+                          (value, datetime.now().strftime("%d.%m.%Y %H:%M:%S"), rid))
+        self.conn.commit()
+        self.reload()
+        for t in (self.tree, self.itree):
+            if t.exists(str(rid)):
+                t.selection_set(str(rid))
+
+    # ---------- списки значений ----------
+    def values_for(self, key):
+        c = self.conn
+        if key == "project_name":
+            v = distinct(c, "projects", "name")
+            for t in ("amis_items", "amis_trips"):
+                for x in distinct(c, t, "project_name"):
+                    if x not in v:
+                        v.append(x)
+            return sorted(v, key=str.lower)
+        if key == "brought_by":
+            return sorted(set(distinct(c, "amis_trips", "brought_by") +
+                              distinct(c, "managers", "name")), key=str.lower)
+        if key == "received_by":
+            return sorted(set(distinct(c, "amis_trips", "received_by") +
+                              distinct(c, "transport_contacts", "name")), key=str.lower)
+        if key == "supplier":
+            return sorted(set(distinct(c, "amis_items", "supplier") +
+                              distinct(c, "suppliers", "name") +
+                              distinct(c, "purchase_specifications", "supplier")), key=str.lower)
+        if key == "manufacturer":
+            return sorted(set(distinct(c, "amis_items", "manufacturer") +
+                              distinct(c, "manufacturers", "name")), key=str.lower)
+        if key == "article":
+            return sorted(set(distinct(c, "amis_items", "article") +
+                              distinct(c, "orders", "article")), key=str.lower)
+        if key == "name":
+            return sorted(set(distinct(c, "amis_items", "name") +
+                              distinct(c, "nomenclature", "name")), key=str.lower)
+        return []
+
+    # ---------- инлайн-правка ----------
+    def kill(self):
+        if self._ed is not None:
+            try: self._ed.destroy()
+            except Exception: pass
+            self._ed = None
+
+    def cell(self, tree, cols, table, allowed, e):
+        if tree.identify_region(e.x, e.y) != "cell":
+            return
+        row = tree.identify_row(e.y); col = tree.identify_column(e.x)
+        if not row or not col:
+            return
+        key = cols[int(col[1:]) - 1][0]
+        if key not in allowed:
+            return
+        box = tree.bbox(row, col)
+        if not box:
+            return
+        x, y, w, h = box
+        self.kill()
+        rid = int(row)
+        r = self.conn.execute("SELECT * FROM %s WHERE id=?" % table, (rid,)).fetchone()
+        if not r:
+            return
+        rec = dict(r)
+        if key in ("brought_by", "received_by", "supplier", "manufacturer",
+                   "project_name", "article", "name", "written_off"):
+            vals = ["да", "нет"] if key == "written_off" else self.values_for(key)
+            fr = ttk.Frame(tree); fr.place(x=x, y=y, width=w, height=h)
+            cb = ttk.Combobox(fr, values=vals)
+            cb.set("да" if key == "written_off" and rec["written_off"] else
+                   ("нет" if key == "written_off" else (rec.get(key) or "")))
+            cb.pack(side=tk.LEFT, fill="both", expand=True)
+
+            def plus():
+                v = cb.get().strip()
+                if not v:
+                    return
+                if key == "supplier":
+                    self.conn.execute("INSERT OR IGNORE INTO suppliers (name) VALUES (?)", (v,))
+                elif key == "manufacturer":
+                    self.conn.execute("INSERT OR IGNORE INTO manufacturers (name) VALUES (?)", (v,))
+                elif key == "project_name":
+                    self.conn.execute("INSERT OR IGNORE INTO projects (name) VALUES (?)", (v,))
+                try: self.conn.commit()
+                except Exception: pass
+                self.kill()
+                self.upd(table, rid, key, v)
+
+            def sel(ev=None):
+                v = cb.get().strip()
+                val = (1 if v == "да" else 0) if key == "written_off" else v
+                self.kill(); self.upd(table, rid, key, val)
+
+            if key != "written_off":
+                ttk.Button(fr, text="+", width=2, command=plus).pack(side=tk.RIGHT)
+            cb.focus_set()
+            cb.bind("<<ComboboxSelected>>", sel)
+            cb.bind("<Return>", sel)
+            cb.bind("<Escape>", lambda ev: self.kill())
+            self._ed = fr
+            return
+        ent = ttk.Entry(tree)
+        cur = fmt(rec.get(key)) if key == "qty" else (
+            pdate(rec.get(key)) if key == "trip_date" else str(rec.get(key) or ""))
+        ent.insert(0, cur); ent.select_range(0, tk.END)
+        ent.place(x=x, y=y, width=w, height=h); ent.focus_set()
+
+        def commit(ev=None):
+            v = ent.get().strip()
+            val = num(v) if key == "qty" else (pdate(v) if key == "trip_date" else v)
+            self.kill(); self.upd(table, rid, key, val)
+
+        ent.bind("<Return>", commit); ent.bind("<Tab>", commit)
+        ent.bind("<Escape>", lambda ev: self.kill()); ent.bind("<FocusOut>", commit)
+        self._ed = ent
+
+    # ---------- операции ----------
+    def add_trip(self):
+        self.conn.execute("INSERT INTO amis_trips (trip_date,project_name,updated_at) VALUES (?,?,?)",
+                          (TODAY(), self.project, datetime.now().strftime("%d.%m.%Y %H:%M:%S")))
+        self.conn.commit()
+        self._tid = self.conn.execute("SELECT last_insert_rowid() i").fetchone()["i"]
+        self.reload(); self.edit_trip()
+
+    def dup_trip(self):
+        t = self.trip(self._tid) if self._tid else None
+        if not t:
+            messagebox.showwarning("Внимание", "Выберите рейс", parent=self); return
+        keys = [k for k in t if k != "id"]
+        self.conn.execute("INSERT INTO amis_trips (%s) VALUES (%s)" % (
+            ",".join(keys), ",".join("?" for _ in keys)), [t[k] for k in keys])
+        nid = self.conn.execute("SELECT last_insert_rowid() i").fetchone()["i"]
+        for it in rows(self.conn, "amis_items", "trip_date=?", (t["trip_date"],)):
+            self.conn.execute("""INSERT INTO amis_items (trip_date,project_name,article,name,qty,
+                                 written_off,supplier,manufacturer,source,source_id)
+                                 VALUES (?,?,?,?,?,?,?,?,?,?)""",
+                              (t["trip_date"], it["project_name"], it["article"], it["name"],
+                               it["qty"], it["written_off"], it["supplier"], it["manufacturer"],
+                               it["source"], it["source_id"]))
+        self.conn.commit(); self._tid = nid; self.reload()
+
+    def del_trip(self):
+        if not self._tid:
+            return
+        t = self.trip(self._tid)
+        n = self.conn.execute("SELECT COUNT(*) c FROM amis_items WHERE trip_date=?",
+                              (t["trip_date"],)).fetchone()["c"]
+        if messagebox.askyesno("Удалить", "Удалить рейс №%s за %s?\nПозиций с этой датой: %d" % (
+                self._tid, t["trip_date"], n) + NL + "«Да» — удалить и позиции, «Нет» — только рейс",
+                parent=self):
+            self.conn.execute("DELETE FROM amis_items WHERE trip_date=?", (t["trip_date"],))
+        self.conn.execute("DELETE FROM amis_trips WHERE id=?", (self._tid,))
+        self.conn.commit(); self._tid = None; self.reload()
+
+    def add_item(self):
+        d = self.cur_date()
+        if not d:
+            messagebox.showwarning("Внимание", "Выберите рейс", parent=self); return
+        self.conn.execute("INSERT INTO amis_items (trip_date,project_name,name,updated_at) VALUES (?,?,?,?)",
+                          (d, self.project, "Позиция", datetime.now().strftime("%d.%m.%Y %H:%M:%S")))
+        self.conn.commit(); self.reload_items()
+
+    def del_item(self):
+        s = self.itree.selection()
+        if s and messagebox.askyesno("Удалить", "Удалить выбранные позиции?", parent=self):
+            for i in s:
+                self.conn.execute("DELETE FROM amis_items WHERE id=?", (int(i),))
+            self.conn.commit(); self.reload_items()
+
+    def from_source(self):
+        d = self.cur_date()
+        if not d:
+            messagebox.showwarning("Внимание", "Выберите рейс в верхней таблице", parent=self); return
+
+        def add(rec):
+            self.conn.execute("""INSERT INTO amis_items (trip_date,project_name,article,name,qty,
+                                 written_off,supplier,manufacturer,source,source_id,updated_at)
+                                 VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+                              (d, rec["proj"], rec["article"], rec["name"], rec["qty"], 0,
+                               rec["supplier"], rec["manufacturer"], rec["source"], rec["id"],
+                               datetime.now().strftime("%d.%m.%Y %H:%M:%S")))
+            self.conn.commit()
+
+        dlg = SourcePicker(self, self.conn, d, add)
+        self.wait_window(dlg)
+        self.reload_items()
+
+    # ---------- карточка рейса ----------
+    def edit_trip(self):
+        t = self.trip(self._tid) if self._tid else None
+        if not t:
+            messagebox.showwarning("Внимание", "Выберите рейс", parent=self); return
+        win = tk.Toplevel(self); win.title("Рейс №%s — все поля" % t["id"])
+        win.geometry("720x420"); win.transient(self)
+        f = ttk.Frame(win, padding=14); f.pack(fill="both", expand=True)
+        ents = {}
+        for i, (k, lab) in enumerate((("trip_date", "Дата"), ("brought_by", "Привез"),
+                                      ("received_by", "Получил"), ("document", "Документ"),
+                                      ("project_name", "Проект"))):
+            ttk.Label(f, text=lab + ":").grid(row=i, column=0, sticky="w", pady=4)
+            if k == "trip_date":
+                e = ttk.Entry(f, width=20); e.insert(0, pdate(t[k]))
+                e.grid(row=i, column=1, sticky="w"); ents[k] = e
+            else:
+                cb = ttk.Combobox(f, values=self.values_for(k), width=52)
+                cb.set(t.get(k) or ""); cb.grid(row=i, column=1, sticky="ew"); ents[k] = cb
+        ttk.Label(f, text="Комментарий:").grid(row=5, column=0, sticky="nw", pady=4)
+        txt = tk.Text(f, height=6, width=54); txt.insert("1.0", t["comment"] or "")
+        txt.grid(row=5, column=1, sticky="ew")
+        f.grid_columnconfigure(1, weight=1)
+        n = self.conn.execute("SELECT COUNT(*) c FROM amis_items WHERE trip_date=?",
+                              (t["trip_date"],)).fetchone()["c"]
+        ttk.Label(f, text="Позиций с этой датой: %d" % n, foreground="#0a58ca").grid(
+            row=6, column=0, columnspan=2, sticky="w", pady=8)
+
+        def save():
+            old = t["trip_date"]
+            vals = {}
+            for k, w in ents.items():
+                v = w.get().strip()
+                vals[k] = pdate(v) if k == "trip_date" else v
+            vals["comment"] = txt.get("1.0", tk.END).strip()
+            vals["updated_at"] = datetime.now().strftime("%d.%m.%Y %H:%M:%S")
+            self.conn.execute("UPDATE amis_trips SET %s WHERE id=?" % ",".join(
+                k + "=?" for k in vals), list(vals.values()) + [t["id"]])
+            if vals["trip_date"] and vals["trip_date"] != old:
+                self.conn.execute("UPDATE amis_items SET trip_date=? WHERE trip_date=?",
+                                  (vals["trip_date"], old))
+            self.conn.commit(); win.destroy(); self.reload()
+
+        b = ttk.Frame(win, padding=(12, 0, 12, 12)); b.pack(fill="x")
+        ttk.Button(b, text="Сохранить", command=save).pack(side=tk.LEFT, padx=4)
+        ttk.Button(b, text="Распечатать", command=lambda: (save(), self.print_trip())).pack(side=tk.LEFT, padx=4)
+        ttk.Button(b, text="Отмена", command=win.destroy).pack(side=tk.LEFT, padx=4)
+        win.bind("<Escape>", lambda e: win.destroy()); win.grab_set()
+
+    # ---------- печать ----------
+    def print_trip(self):
+        t = self.trip(self._tid) if self._tid else None
+        if not t:
+            messagebox.showwarning("Внимание", "Выберите рейс в верхней таблице", parent=self); return
+        items = rows(self.conn, "amis_items", "trip_date=?", (t["trip_date"],))
+        d = filedialog.askdirectory(parent=self, title="Папка для сохранения документа")
+        if not d:
+            return
+        name = re.sub(r'[<>:"/\\|?*]', "-", "ОТВЕЗ_АМИС_%s_%s.docx" % (t["id"], t["trip_date"]))
+        path = os.path.join(d, name)
+        try:
+            build_amis_docx(path, t, items)
+        except Exception as e:
+            messagebox.showerror("Печать", str(e), parent=self); return
+        if messagebox.askyesno("Сохранено", path + NL + NL + "Позиций: %d" % len(items) +
+                               NL + NL + "Открыть файл?", parent=self):
+            try: os.startfile(path)
+            except Exception: pass
+
+    # ---------- импорт/экспорт ----------
+    def do_import(self):
+        a = find_file("ОТВЕЗ в АМИС.xlsx")
+        b = find_file("ОТВЕЗ В АМИС наименование.xlsx")
+        if not a:
+            a = filedialog.askopenfilename(parent=self, title="ОТВЕЗ в АМИС.xlsx",
+                                           filetypes=[("Excel", "*.xlsx")])
+        if not b:
+            b = filedialog.askopenfilename(parent=self, title="ОТВЕЗ В АМИС наименование.xlsx",
+                                           filetypes=[("Excel", "*.xlsx")])
+        try:
+            x, y = import_excel(self.conn, a, b, log=lambda m: None)
+        except Exception as e:
+            messagebox.showerror("Импорт", str(e), parent=self); return
+        self.reload()
+        messagebox.showinfo("Импорт", "Рейсов: %d\nПозиций: %d" % (x, y), parent=self)
+
+    def export(self):
+        try:
+            import openpyxl
+            from openpyxl.styles import Font
+        except ImportError:
+            messagebox.showerror("Экспорт", "Нужен openpyxl", parent=self); return
+        p = filedialog.asksaveasfilename(parent=self, defaultextension=".xlsx",
+                                         initialfile="ОТВЕЗ_в_АМИС.xlsx")
+        if not p:
+            return
+        wb = openpyxl.Workbook(); ws = wb.active; ws.title = "ОТВЕЗ в АМИС"
+        ws.append([t for _, t, _ in TCOLS])
+        for c in ws[1]: c.font = Font(bold=True)
+        for r in self.trips():
+            ws.append([pdate(r["trip_date"]) if k == "trip_date" else r.get(k) for k, _, _ in TCOLS])
+        w2 = wb.create_sheet("наименование")
+        w2.append([t for _, t, _ in ICOLS])
+        for c in w2[1]: c.font = Font(bold=True)
+        for r in rows(self.conn, "amis_items"):
+            w2.append(["да" if r["written_off"] else "нет" if k == "written_off" else
+                       (pdate(r["trip_date"]) if k == "trip_date" else r.get(k)) for k, _, _ in ICOLS])
+        ws.freeze_panes = "C2"; w2.freeze_panes = "C2"
+        try:
+            wb.save(p); messagebox.showinfo("Экспорт", "Сохранено:\n" + p, parent=self)
+        except Exception as e:
+            messagebox.showerror("Экспорт", str(e), parent=self)

@@ -1,0 +1,990 @@
+# -*- coding: utf-8 -*-
+"""ЗАКАЗ ТРАНСПОРТА: заявки, места/габариты, справочники, импорт Excel."""
+import os
+import pathlib
+import re
+import tkinter as tk
+from tkinter import ttk, messagebox, filedialog
+from datetime import datetime, date
+
+NL = chr(10)
+TODAY = lambda: date.today().strftime("%d.%m.%Y")
+
+
+def num(v, d=0.0):
+    try:
+        return float(str(v).replace(" ", "").replace("\u00a0", "").replace(",", "."))
+    except (TypeError, ValueError):
+        return d
+
+
+def fmt(v):
+    f = num(v)
+    return str(int(f)) if f == int(f) else ("%g" % f)
+
+
+def pdate(v):
+    if v is None or v == "":
+        return ""
+    if isinstance(v, (datetime, date)):
+        return v.strftime("%d.%m.%Y")
+    s = str(v).strip()
+    for f in ("%d.%m.%Y", "%m/%d/%y", "%m/%d/%Y", "%d-%b-%y", "%d-%b-%Y", "%Y-%m-%d"):
+        try:
+            return datetime.strptime(s, f).strftime("%d.%m.%Y")
+        except ValueError:
+            pass
+    return s
+
+
+SCHEMA = [
+    ("transport_payers", "name TEXT UNIQUE NOT NULL, inn TEXT DEFAULT '', note TEXT DEFAULT ''"),
+    ("transport_send_types", "name TEXT UNIQUE NOT NULL, note TEXT DEFAULT ''"),
+    ("transport_deliveries", "name TEXT UNIQUE NOT NULL, note TEXT DEFAULT ''"),
+    ("transport_truck_types", "name TEXT UNIQUE NOT NULL, note TEXT DEFAULT ''"),
+    ("transport_orgs", "name TEXT UNIQUE NOT NULL, note TEXT DEFAULT ''"),
+    ("transport_addresses", "org_id INTEGER NOT NULL, address TEXT NOT NULL, note TEXT DEFAULT ''"),
+    ("transport_contacts", "org_id INTEGER NOT NULL, name TEXT NOT NULL, phone TEXT DEFAULT '', position TEXT DEFAULT '', note TEXT DEFAULT ''"),
+    ("transport_drivers", "name TEXT UNIQUE NOT NULL, phone TEXT DEFAULT '', passport TEXT DEFAULT '', license TEXT DEFAULT '', car_model TEXT DEFAULT '', car_number TEXT DEFAULT '', note TEXT DEFAULT ''"),
+    ("transport_cars", "number TEXT UNIQUE NOT NULL, model TEXT DEFAULT '', note TEXT DEFAULT ''"),
+    ("transport_orders", """order_date TEXT DEFAULT '', payer TEXT DEFAULT '', ship_date TEXT DEFAULT '',
+        ship_time TEXT DEFAULT '', send_type TEXT DEFAULT '', delivery TEXT DEFAULT '',
+        places REAL DEFAULT 0, weight REAL DEFAULT 0, packing TEXT DEFAULT '', truck_type TEXT DEFAULT '',
+        from_org TEXT DEFAULT '', from_addr TEXT DEFAULT '', from_contact TEXT DEFAULT '', from_phone TEXT DEFAULT '',
+        to_org TEXT DEFAULT '', to_addr TEXT DEFAULT '', to_contact TEXT DEFAULT '', to_phone TEXT DEFAULT '',
+        driver TEXT DEFAULT '', driver_phone TEXT DEFAULT '', driver_passport TEXT DEFAULT '', driver_license TEXT DEFAULT '',
+        car_model TEXT DEFAULT '', car_number TEXT DEFAULT '', project_name TEXT DEFAULT '',
+        note TEXT DEFAULT '', driver_note TEXT DEFAULT '', updated_at TEXT DEFAULT ''"""),
+    ("transport_items", """order_id INTEGER NOT NULL, name TEXT DEFAULT '', weight REAL DEFAULT 0,
+        length REAL DEFAULT 0, width REAL DEFAULT 0, height REAL DEFAULT 0, note TEXT DEFAULT ''"""),
+]
+
+OCOLS = [("id", "Код", 50), ("order_date", "Дата\nзаказа", 82), ("payer", "Плательщик", 165),
+         ("ship_date", "Дата\nотправки", 82), ("ship_time", "Время\nподачи", 68),
+         ("send_type", "Тип отправки", 130), ("delivery", "Доставка", 90),
+         ("places", "Кол-во\nмест", 62), ("weight", "Общий\nвес кг", 78),
+         ("packing", "Упаковка", 78), ("truck_type", "Тип машины", 125),
+         ("from_org", "ОТКУДА\nОрганизация", 185), ("from_addr", "ОТКУДА\nАдрес", 230),
+         ("from_contact", "ОТКУДА\nКонтакт", 140), ("from_phone", "ОТКУДА\nТелефон", 125),
+         ("to_org", "КУДА\nОрганизация", 185), ("to_addr", "КУДА\nАдрес", 230),
+         ("to_contact", "КУДА\nКонтакт", 140), ("to_phone", "КУДА\nТелефон", 125),
+         ("driver", "Водитель", 175), ("driver_phone", "Телефон", 125),
+         ("driver_passport", "Паспорт водителя", 230), ("driver_license", "ВУ", 160),
+         ("car_model", "Модель авто", 110), ("car_number", "Номер авто", 130),
+         ("project_name", "ПРОЕКТ", 150), ("note", "Комментарии", 230),
+         ("driver_note", "Комментарии\nдля водителя", 250)]
+
+ICOLS = [("id", "Код1", 55), ("order_id", "Код", 50), ("name", "Наименование", 330),
+         ("weight", "ВЕС кг", 78), ("length", "ДЛИНА м", 80),
+         ("width", "ШИРИНА м", 85), ("height", "ВЫСОТА м", 85), ("note", "Примечание", 200)]
+
+DIR_OF = {"payer": ("transport_payers", "Плательщики"),
+          "send_type": ("transport_send_types", "Тип отправки"),
+          "delivery": ("transport_deliveries", "Тип доставки"),
+          "truck_type": ("transport_truck_types", "Тип машины"),
+          "from_org": ("transport_orgs", "Организации"),
+          "to_org": ("transport_orgs", "Организации"),
+          "driver": ("transport_drivers", "Водители"),
+          "car_number": ("transport_cars", "Машины")}
+NUMF = {"places", "weight", "length", "width", "height"}
+
+
+def ensure(conn):
+    for t, cols in SCHEMA:
+        conn.execute("CREATE TABLE IF NOT EXISTS %s (id INTEGER PRIMARY KEY AUTOINCREMENT, %s)" % (t, cols))
+    conn.commit()
+    for t, vals in (("transport_send_types", ["Отдельная машина", "Сборная машина", "Отдельная машина сборная отправка"]),
+                    ("transport_deliveries", ["До двери", "До терминала", "Самовывоз"]),
+                    ("transport_truck_types", ["Задняя загрузка", "Верхняя загрузка", "Боковая загрузка", "С гидробортом"]),
+                    ("transport_payers", ['ООО "ВЕКТОР ГРУПП"'])):
+        for v in vals:
+            conn.execute("INSERT OR IGNORE INTO %s (name) VALUES (?)" % t, (v,))
+    conn.commit()
+
+
+def rows(conn, table, where="", args=()):
+    sql = "SELECT * FROM %s" % table
+    if where:
+        sql += " WHERE " + where
+    return [dict(r) for r in conn.execute(sql + " ORDER BY id", args)]
+
+
+def names(conn, table):
+    return [r["name"] for r in rows(conn, table)]
+
+
+def add_simple(conn, table, name, extra=None):
+    name = (name or "").strip()
+    if not name:
+        return None
+    keys = ["name"] + list((extra or {}).keys())
+    vals = [name] + list((extra or {}).values())
+    cur = conn.execute("INSERT OR IGNORE INTO %s (%s) VALUES (%s)" % (
+        table, ",".join(keys), ",".join("?" for _ in keys)), vals)
+    conn.commit()
+    if cur.lastrowid:
+        return cur.lastrowid
+    r = conn.execute("SELECT id FROM %s WHERE name=?" % table, (name,)).fetchone()
+    return r["id"] if r else None
+
+
+# ======================= справочники =======================
+class DirDialog(tk.Toplevel):
+    """Универсальный справочник: список + карточка."""
+    def __init__(self, parent, conn, table, title, fields, on_changed=None):
+        super().__init__(parent)
+        self.conn, self.table, self.fields, self.on_changed = conn, table, fields, on_changed
+        self.title(title)
+        self.geometry("980x560")
+        self.transient(parent)
+        self._id = None
+        bar = ttk.Frame(self, padding=(10, 8)); bar.pack(fill="x")
+        ttk.Button(bar, text="Добавить", command=self.new).pack(side=tk.LEFT, padx=3)
+        ttk.Button(bar, text="Удалить", command=self.delete).pack(side=tk.LEFT, padx=3)
+        ttk.Label(bar, text="Поиск:").pack(side=tk.LEFT, padx=(12, 4))
+        self.e_find = ttk.Entry(bar, width=26); self.e_find.pack(side=tk.LEFT)
+        self.e_find.bind("<KeyRelease>", lambda e: self.reload())
+        self.lbl = ttk.Label(bar, text="", foreground="#0a58ca"); self.lbl.pack(side=tk.RIGHT)
+        mid = ttk.LabelFrame(self, text=title, padding=6)
+        mid.pack(fill="both", expand=True, padx=10, pady=4)
+        self.tree = ttk.Treeview(mid, columns=[k for k, _, _ in fields], show="headings", height=12)
+        for k, lab, w in fields:
+            self.tree.heading(k, text=lab); self.tree.column(k, width=w, anchor="w")
+        vs = ttk.Scrollbar(mid, orient=tk.VERTICAL, command=self.tree.yview)
+        hs = ttk.Scrollbar(mid, orient=tk.HORIZONTAL, command=self.tree.xview)
+        self.tree.configure(yscroll=vs.set, xscroll=hs.set)
+        self.tree.grid(row=0, column=0, sticky="nsew"); vs.grid(row=0, column=1, sticky="ns")
+        hs.grid(row=1, column=0, sticky="ew")
+        mid.grid_rowconfigure(0, weight=1); mid.grid_columnconfigure(0, weight=1)
+        self.tree.bind("<<TreeviewSelect>>", self.pick)
+        frm = ttk.LabelFrame(self, text="Карточка", padding=10); frm.pack(fill="x", padx=10, pady=4)
+        self.ents = {}
+        for i, (k, lab, _) in enumerate(fields):
+            r, c = divmod(i, 2)
+            ttk.Label(frm, text=lab + ":").grid(row=r, column=c * 2, sticky="w", pady=3, padx=(0, 4))
+            e = ttk.Entry(frm, width=40); e.grid(row=r, column=c * 2 + 1, sticky="ew", padx=(0, 12))
+            self.ents[k] = e
+        frm.grid_columnconfigure(1, weight=1); frm.grid_columnconfigure(3, weight=1)
+        bot = ttk.Frame(self, padding=(10, 4, 10, 10)); bot.pack(fill="x")
+        ttk.Button(bot, text="Сохранить", command=self.save).pack(side=tk.LEFT, padx=4)
+        ttk.Button(bot, text="Очистить", command=self.new).pack(side=tk.LEFT, padx=4)
+        ttk.Button(bot, text="Закрыть", command=self.close).pack(side=tk.RIGHT, padx=4)
+        self.bind("<Escape>", lambda e: self.close())
+        self.reload(); self.update_idletasks()
+        try: self.grab_set()
+        except tk.TclError: pass
+
+    def reload(self):
+        for i in self.tree.get_children(): self.tree.delete(i)
+        q = (self.e_find.get() or "").lower()
+        n = 0
+        for r in rows(self.conn, self.table):
+            if q and q not in " ".join(str(r.get(k) or "") for k, _, _ in self.fields).lower():
+                continue
+            self.tree.insert("", tk.END, iid=str(r["id"]), values=[r.get(k) or "" for k, _, _ in self.fields])
+            n += 1
+        self.lbl.config(text="записей: %d" % n, foreground="#0a58ca")
+
+    def pick(self, e=None):
+        s = self.tree.selection()
+        if not s: return
+        self._id = int(s[0])
+        for (k, _, _), v in zip(self.fields, self.tree.item(s[0])["values"]):
+            self.ents[k].delete(0, tk.END); self.ents[k].insert(0, str(v))
+
+    def new(self):
+        self._id = None
+        for k in self.ents: self.ents[k].delete(0, tk.END)
+        self.ents[self.fields[0][0]].focus_set()
+
+    def save(self):
+        vals = {k: self.ents[k].get().strip() for k, _, _ in self.fields}
+        if not vals[self.fields[0][0]]:
+            messagebox.showwarning("Внимание", "Заполните первое поле", parent=self); return
+        try:
+            if self._id is None:
+                keys = list(vals)
+                self.conn.execute("INSERT INTO %s (%s) VALUES (%s)" % (
+                    self.table, ",".join(keys), ",".join("?" for _ in keys)), list(vals.values()))
+            else:
+                self.conn.execute("UPDATE %s SET %s WHERE id=?" % (
+                    self.table, ",".join(k + "=?" for k in vals)), list(vals.values()) + [self._id])
+            self.conn.commit()
+        except Exception as e:
+            messagebox.showerror("Ошибка", str(e), parent=self); return
+        self.reload(); self.lbl.config(text="сохранено", foreground="#198754")
+
+    def delete(self):
+        s = self.tree.selection()
+        if not s:
+            messagebox.showwarning("Внимание", "Выберите запись", parent=self); return
+        if messagebox.askyesno("Удалить", "Удалить запись?", parent=self):
+            self.conn.execute("DELETE FROM %s WHERE id=?" % self.table, (int(s[0]),))
+            self.conn.commit(); self.new(); self.reload()
+
+    def close(self):
+        if self.on_changed:
+            try: self.on_changed()
+            except Exception: pass
+        self.destroy()
+
+
+class OrgsDialog(tk.Toplevel):
+    """Организации + подбазы адресов и контактов."""
+    def __init__(self, parent, conn, on_changed=None):
+        super().__init__(parent)
+        self.conn, self.on_changed = conn, on_changed
+        self.title("Организации · адреса · контакты")
+        self.geometry("1180x680"); self.transient(parent)
+        self._org = None
+        pan = ttk.Frame(self, padding=10); pan.pack(fill="both", expand=True)
+        left = ttk.LabelFrame(pan, text="Организации", padding=6)
+        left.pack(side=tk.LEFT, fill="y")
+        self.orgs = ttk.Treeview(left, columns=("name",), show="headings", height=20)
+        self.orgs.heading("name", text="Наименование"); self.orgs.column("name", width=290)
+        self.orgs.pack(fill="both", expand=True)
+        self.orgs.bind("<<TreeviewSelect>>", self.pick_org)
+        lf = ttk.Frame(left); lf.pack(fill="x", pady=6)
+        self.e_org = ttk.Entry(lf, width=34); self.e_org.pack(fill="x")
+        bf = ttk.Frame(left); bf.pack(fill="x", pady=4)
+        ttk.Button(bf, text="Добавить", command=self.add_org).pack(side=tk.LEFT, padx=2)
+        ttk.Button(bf, text="Удалить", command=self.del_org).pack(side=tk.LEFT, padx=2)
+
+        right = ttk.Notebook(pan); right.pack(side=tk.LEFT, fill="both", expand=True, padx=(10, 0))
+        self.a_tree = self._sub(right, "Адреса", [("address", "Адрес", 620), ("note", "Примечание", 200)], self.save_addr, self.del_addr)
+        self.c_tree = self._sub(right, "Контакты", [("name", "ФИО", 220), ("phone", "Телефон", 150),
+                                                   ("position", "Должность", 160), ("note", "Примечание", 180)],
+                                self.save_contact, self.del_contact)
+        ttk.Button(self, text="Закрыть", command=self.close).pack(pady=(0, 8))
+        self.bind("<Escape>", lambda e: self.close())
+        self.reload_orgs(); self.update_idletasks()
+        try: self.grab_set()
+        except tk.TclError: pass
+
+    def _sub(self, nb, title, fields, save, delete):
+        f = ttk.Frame(nb, padding=6); nb.add(f, text="  " + title + "  ")
+        tv = ttk.Treeview(f, columns=[k for k, _, _ in fields], show="headings", height=14)
+        for k, lab, w in fields:
+            tv.heading(k, text=lab); tv.column(k, width=w, anchor="w")
+        tv.pack(fill="both", expand=True)
+        ef = ttk.Frame(f); ef.pack(fill="x", pady=6)
+        ents = {}
+        for i, (k, lab, _) in enumerate(fields):
+            ttk.Label(ef, text=lab + ":").grid(row=i, column=0, sticky="w", pady=2)
+            e = ttk.Entry(ef, width=70); e.grid(row=i, column=1, sticky="ew", padx=6)
+            ents[k] = e
+        ef.grid_columnconfigure(1, weight=1)
+        bb = ttk.Frame(f); bb.pack(fill="x")
+        ttk.Button(bb, text="Добавить / сохранить", command=lambda: save(ents, tv)).pack(side=tk.LEFT, padx=3)
+        ttk.Button(bb, text="Удалить", command=lambda: delete(tv)).pack(side=tk.LEFT, padx=3)
+        ttk.Button(bb, text="Очистить", command=lambda: [e.delete(0, tk.END) for e in ents.values()]).pack(side=tk.LEFT, padx=3)
+        tv._ents = ents; tv._fields = fields; tv._sel = None
+        tv.bind("<<TreeviewSelect>>", lambda e, t=tv: self._fill(t))
+        return tv
+
+    def _fill(self, tv):
+        s = tv.selection()
+        if not s: return
+        tv._sel = int(s[0])
+        for (k, _, _), v in zip(tv._fields, tv.item(s[0])["values"]):
+            tv._ents[k].delete(0, tk.END); tv._ents[k].insert(0, str(v))
+
+    def reload_orgs(self):
+        for i in self.orgs.get_children(): self.orgs.delete(i)
+        for r in rows(self.conn, "transport_orgs"):
+            self.orgs.insert("", tk.END, iid=str(r["id"]), values=(r["name"],))
+        self.reload_subs()
+
+    def pick_org(self, e=None):
+        s = self.orgs.selection()
+        self._org = int(s[0]) if s else None
+        if s:
+            self.e_org.delete(0, tk.END); self.e_org.insert(0, self.orgs.item(s[0])["values"][0])
+        self.reload_subs()
+
+    def reload_subs(self):
+        for tv, table in ((self.a_tree, "transport_addresses"), (self.c_tree, "transport_contacts")):
+            for i in tv.get_children(): tv.delete(i)
+            tv._sel = None
+            if self._org is None: continue
+            for r in rows(self.conn, table, "org_id=?", (self._org,)):
+                tv.insert("", tk.END, iid=str(r["id"]), values=[r.get(k) or "" for k, _, _ in tv._fields])
+
+    def add_org(self):
+        n = self.e_org.get().strip()
+        if not n: return
+        self.conn.execute("INSERT OR IGNORE INTO transport_orgs (name) VALUES (?)", (n,))
+        self.conn.commit(); self.reload_orgs()
+
+    def del_org(self):
+        if self._org is None: return
+        if messagebox.askyesno("Удалить", "Удалить организацию с адресами и контактами?", parent=self):
+            for t in ("transport_orgs", "transport_addresses", "transport_contacts"):
+                col = "id" if t == "transport_orgs" else "org_id"
+                self.conn.execute("DELETE FROM %s WHERE %s=?" % (t, col), (self._org,))
+            self.conn.commit(); self._org = None; self.reload_orgs()
+
+    def _save_sub(self, tv, table, ents):
+        if self._org is None:
+            messagebox.showwarning("Внимание", "Выберите организацию", parent=self); return
+        vals = {k: ents[k].get().strip() for k, _, _ in tv._fields}
+        if not vals[tv._fields[0][0]]: return
+        if tv._sel:
+            self.conn.execute("UPDATE %s SET %s WHERE id=?" % (
+                table, ",".join(k + "=?" for k in vals)), list(vals.values()) + [tv._sel])
+        else:
+            keys = ["org_id"] + list(vals)
+            self.conn.execute("INSERT INTO %s (%s) VALUES (%s)" % (
+                table, ",".join(keys), ",".join("?" for _ in keys)), [self._org] + list(vals.values()))
+        self.conn.commit(); self.reload_subs()
+
+    def save_addr(self, ents, tv): self._save_sub(tv, "transport_addresses", ents)
+    def save_contact(self, ents, tv): self._save_sub(tv, "transport_contacts", ents)
+
+    def _del_sub(self, tv, table):
+        s = tv.selection()
+        if s and messagebox.askyesno("Удалить", "Удалить запись?", parent=self):
+            self.conn.execute("DELETE FROM %s WHERE id=?" % table, (int(s[0]),))
+            self.conn.commit(); self.reload_subs()
+
+    def del_addr(self, tv): self._del_sub(tv, "transport_addresses")
+    def del_contact(self, tv): self._del_sub(tv, "transport_contacts")
+
+    def close(self):
+        if self.on_changed:
+            try: self.on_changed()
+            except Exception: pass
+        self.destroy()
+
+
+def quick_add(parent, conn, table, prefill=""):
+    """Быстрое добавление значения справочника, возвращает name."""
+    win = tk.Toplevel(parent); win.title("Новая запись"); win.geometry("460x230")
+    win.transient(parent)
+    f = ttk.Frame(win, padding=12); f.pack(fill="both", expand=True)
+    ttk.Label(f, text="Наименование / ФИО / номер:").pack(anchor="w")
+    e1 = ttk.Entry(f, width=48); e1.pack(fill="x", pady=4); e1.insert(0, prefill or "")
+    ttk.Label(f, text="Телефон / примечание (необязательно):").pack(anchor="w")
+    e2 = ttk.Entry(f, width=48); e2.pack(fill="x", pady=4)
+    res = {"v": None}
+
+    def ok():
+        v = e1.get().strip()
+        if not v: return
+        extra = {}
+        if table == "transport_drivers":
+            extra = {"phone": e2.get().strip()}
+        elif table == "transport_cars":
+            extra = {"model": e2.get().strip()}
+        elif table in ("transport_payers",):
+            extra = {"note": e2.get().strip()}
+        add_simple(conn, table, v, extra)
+        res["v"] = v; win.destroy()
+
+    b = ttk.Frame(win, padding=(12, 0, 12, 12)); b.pack(fill="x")
+    ttk.Button(b, text="Сохранить", command=ok).pack(side=tk.LEFT, padx=4)
+    ttk.Button(b, text="Отмена", command=win.destroy).pack(side=tk.LEFT, padx=4)
+    win.bind("<Return>", lambda e: ok()); win.bind("<Escape>", lambda e: win.destroy())
+    e1.focus_set(); win.grab_set(); parent.wait_window(win)
+    return res["v"]
+
+
+# ======================= импорт Excel =======================
+def find_file(name):
+    """Ищет Excel в типичных папках пользователя и репозитория."""
+    home = os.path.expanduser("~")
+    dirs = [r"F:\Basa_project", os.getcwd(),
+            os.path.join(home, "Downloads"), os.path.join(home, "Загрузки"),
+            os.path.join(home, "Desktop"), os.path.join(home, "Рабочий стол"),
+            os.path.join(home, "Documents"), os.path.join(home, "Документы"),
+            os.path.join(home, "OneDrive", "Desktop"),
+            os.path.join(home, "OneDrive", "Рабочий стол"),
+            os.environ.get("TEMP", "")]
+    for d in dirs:
+        if d and os.path.isfile(os.path.join(d, name)):
+            return os.path.join(d, name)
+    for d in dirs[2:10]:
+        if not d or not os.path.isdir(d):
+            continue
+        base = d.rstrip(os.sep).count(os.sep)
+        for root, subs, files in os.walk(d):
+            if name in files:
+                return os.path.join(root, name)
+            if root.count(os.sep) - base >= 2:
+                subs[:] = []
+    return None
+
+
+def import_excel(conn, orders_path, sizes_path, log=print):
+    import openpyxl
+    ensure(conn)
+    n_o = n_i = 0
+    if orders_path and os.path.isfile(orders_path):
+        wb = openpyxl.load_workbook(orders_path, data_only=True)
+        ws = wb[wb.sheetnames[0]]
+        data = list(ws.values)
+        head = None
+        for row in data:
+            cells = [("" if c is None else str(c).strip()) for c in row]
+            if cells and cells[0].lower() == "код":
+                head = cells; continue
+            if not cells or not cells[0] or head is None:
+                continue
+            try:
+                code = int(num(cells[0]))
+            except Exception:
+                continue
+            g = lambda i: cells[i] if i < len(cells) else ""
+            rec = {"order_date": pdate(g(1)), "payer": g(2), "ship_date": pdate(g(3)),
+                   "ship_time": g(4), "send_type": g(5), "delivery": g(6),
+                   "places": num(g(7)), "weight": num(g(8)), "packing": g(9), "truck_type": g(10),
+                   "from_org": g(11), "from_addr": g(12), "from_contact": g(13), "from_phone": g(14),
+                   "to_org": g(15), "to_addr": g(16), "to_contact": g(17), "to_phone": g(18),
+                   "driver": g(19), "driver_phone": g(20), "driver_passport": g(21),
+                   "driver_license": g(22), "car_model": g(23), "car_number": g(24),
+                   "project_name": g(25), "note": g(26), "driver_note": g(27),
+                   "updated_at": datetime.now().strftime("%d.%m.%Y %H:%M:%S")}
+            ex = conn.execute("SELECT id FROM transport_orders WHERE id=?", (code,)).fetchone()
+            if ex:
+                conn.execute("UPDATE transport_orders SET %s WHERE id=?" % ",".join(
+                    k + "=?" for k in rec), list(rec.values()) + [code])
+            else:
+                keys = ["id"] + list(rec)
+                conn.execute("INSERT INTO transport_orders (%s) VALUES (%s)" % (
+                    ",".join(keys), ",".join("?" for _ in keys)), [code] + list(rec.values()))
+            n_o += 1
+            for t, v in (("transport_payers", rec["payer"]), ("transport_send_types", rec["send_type"]),
+                         ("transport_deliveries", rec["delivery"]), ("transport_truck_types", rec["truck_type"])):
+                if v: add_simple(conn, t, v)
+            for side in ("from", "to"):
+                org, addr = rec[side + "_org"], rec[side + "_addr"]
+                if org:
+                    oid = add_simple(conn, "transport_orgs", org)
+                    if oid and addr:
+                        if not conn.execute("SELECT id FROM transport_addresses WHERE org_id=? AND address=?",
+                                            (oid, addr)).fetchone():
+                            conn.execute("INSERT INTO transport_addresses (org_id,address) VALUES (?,?)", (oid, addr))
+                    ct, ph = rec[side + "_contact"], rec[side + "_phone"]
+                    if oid and ct:
+                        if not conn.execute("SELECT id FROM transport_contacts WHERE org_id=? AND name=?",
+                                            (oid, ct)).fetchone():
+                            conn.execute("INSERT INTO transport_contacts (org_id,name,phone) VALUES (?,?,?)",
+                                         (oid, ct, ph))
+            remember(conn, rec)
+        conn.commit()
+        log("заказов импортировано: %d" % n_o)
+    if sizes_path and os.path.isfile(sizes_path):
+        wb = openpyxl.load_workbook(sizes_path, data_only=True)
+        ws = wb[wb.sheetnames[0]]
+        for row in ws.values:
+            c = [("" if x is None else str(x).strip()) for x in row]
+            if len(c) < 7 or not c[0] or c[0].lower() == "код":
+                continue
+            try:
+                oid = int(num(c[0])); iid = int(num(c[6]))
+            except Exception:
+                continue
+            rec = {"order_id": oid, "name": c[1], "weight": num(c[2]),
+                   "length": num(c[3]), "width": num(c[4]), "height": num(c[5])}
+            ex = conn.execute("SELECT id FROM transport_items WHERE id=?", (iid,)).fetchone()
+            if ex:
+                conn.execute("UPDATE transport_items SET %s WHERE id=?" % ",".join(
+                    k + "=?" for k in rec), list(rec.values()) + [iid])
+            else:
+                keys = ["id"] + list(rec)
+                conn.execute("INSERT INTO transport_items (%s) VALUES (%s)" % (
+                    ",".join(keys), ",".join("?" for _ in keys)), [iid] + list(rec.values()))
+            n_i += 1
+        conn.commit()
+        log("мест импортировано: %d" % n_i)
+    return n_o, n_i
+
+
+def remember(conn, r):
+    """Водители и машины запоминаются автоматически."""
+    d = (r.get("driver") or "").strip()
+    if d:
+        ex = conn.execute("SELECT id FROM transport_drivers WHERE name=?", (d,)).fetchone()
+        vals = (r.get("driver_phone", ""), r.get("driver_passport", ""),
+                r.get("driver_license", ""), r.get("car_model", ""), r.get("car_number", ""))
+        if ex:
+            conn.execute("""UPDATE transport_drivers SET phone=?,passport=?,license=?,
+                            car_model=?,car_number=? WHERE id=?""", vals + (ex["id"],))
+        else:
+            conn.execute("""INSERT INTO transport_drivers (name,phone,passport,license,car_model,car_number)
+                            VALUES (?,?,?,?,?,?)""", (d,) + vals)
+    cn = (r.get("car_number") or "").strip()
+    if cn:
+        ex = conn.execute("SELECT id FROM transport_cars WHERE number=?", (cn,)).fetchone()
+        if ex:
+            conn.execute("UPDATE transport_cars SET model=? WHERE id=?", (r.get("car_model", ""), ex["id"]))
+        else:
+            conn.execute("INSERT INTO transport_cars (number,model) VALUES (?,?)",
+                         (cn, r.get("car_model", "")))
+    conn.commit()
+
+
+# ======================= главное окно =======================
+class TransportDialog(tk.Toplevel):
+    def __init__(self, parent, db, project="", app=None):
+        super().__init__(parent)
+        self.db, self.conn, self.project, self.app = db, db.conn, project or "", app
+        self.title("ЗАКАЗ ТРАНСПОРТА")
+        self.geometry("1660x880"); self.transient(parent)
+        ensure(self.conn)
+        self._ed = None
+        self._oid = None
+        st = ttk.Style(self)
+        st.configure("Tr.Treeview", rowheight=26)
+        st.configure("Tr.Treeview.Heading", padding=(4, 11, 4, 11), font=("Arial", 9, "bold"))
+
+        bar = ttk.Frame(self, padding=(10, 8)); bar.pack(fill="x")
+        for t, c in (("Добавить заказ", self.add_order), ("Редактировать", self.edit_order),
+                     ("Дублировать", self.dup_order), ("Удалить заказ", self.del_order),
+                     ("Плательщики", lambda: self.dir("transport_payers", "Плательщики",
+                        [("name", "Наименование", 320), ("inn", "ИНН", 140), ("note", "Примечание", 260)])),
+                     ("Тип отправки", lambda: self.simple("transport_send_types", "Тип отправки")),
+                     ("Тип доставки", lambda: self.simple("transport_deliveries", "Тип доставки")),
+                     ("Тип машины", lambda: self.simple("transport_truck_types", "Тип машины")),
+                     ("Организации", self.orgs),
+                     ("Водители", lambda: self.dir("transport_drivers", "Водители",
+                        [("name", "ФИО", 220), ("phone", "Телефон", 130), ("passport", "Паспорт", 260),
+                         ("license", "ВУ", 160), ("car_model", "Модель", 120), ("car_number", "Номер", 130)])),
+                     ("Машины", lambda: self.dir("transport_cars", "Машины",
+                        [("number", "Номер", 200), ("model", "Модель", 200), ("note", "Примечание", 260)])),
+                     ("Импорт Excel", self.do_import), ("Экспорт", self.export)):
+            ttk.Button(bar, text=t, command=c).pack(side=tk.LEFT, padx=2)
+        self.v_proj = tk.BooleanVar(value=False)
+        ttk.Checkbutton(bar, text="Только текущий проект", variable=self.v_proj,
+                        command=self.reload).pack(side=tk.LEFT, padx=8)
+        self.lbl = ttk.Label(bar, text="", foreground="#0a58ca"); self.lbl.pack(side=tk.RIGHT)
+
+        top = ttk.LabelFrame(self, text="Заявки на транспорт · двойной клик по ячейке — правка · справочные поля со списком и кнопкой +", padding=6)
+        top.pack(fill="both", expand=True, padx=10, pady=4)
+        self.tree = ttk.Treeview(top, columns=[c[0] for c in OCOLS], show="headings", height=13, style="Tr.Treeview")
+        for k, t, w in OCOLS:
+            self.tree.heading(k, text=t)
+            self.tree.column(k, width=w, anchor="e" if k in NUMF else "w")
+        vs = ttk.Scrollbar(top, orient=tk.VERTICAL, command=self.tree.yview)
+        hs = ttk.Scrollbar(top, orient=tk.HORIZONTAL, command=self.tree.xview)
+        self.tree.configure(yscroll=vs.set, xscroll=hs.set)
+        self.tree.grid(row=0, column=0, sticky="nsew"); vs.grid(row=0, column=1, sticky="ns")
+        hs.grid(row=1, column=0, sticky="ew")
+        top.grid_rowconfigure(0, weight=1); top.grid_columnconfigure(0, weight=1)
+        self.tree.tag_configure("nop", background="#fff8e1")
+        self.tree.bind("<Double-1>", lambda e: self.cell(self.tree, OCOLS, "transport_orders", e))
+        self.tree.bind("<<TreeviewSelect>>", self.pick)
+        self.tree.bind("<Return>", lambda e: self.edit_order())
+
+        bot = ttk.LabelFrame(self, text="Места и габариты выбранного заказа (Код)", padding=6)
+        bot.pack(fill="both", expand=True, padx=10, pady=4)
+        bb = ttk.Frame(bot); bb.pack(fill="x")
+        ttk.Button(bb, text="Добавить место", command=self.add_item).pack(side=tk.LEFT, padx=3)
+        ttk.Button(bb, text="Удалить место", command=self.del_item).pack(side=tk.LEFT, padx=3)
+        self.sum = ttk.Label(bb, text="", foreground="#0a58ca"); self.sum.pack(side=tk.RIGHT)
+        self.itree = ttk.Treeview(bot, columns=[c[0] for c in ICOLS], show="headings", height=9, style="Tr.Treeview")
+        for k, t, w in ICOLS:
+            self.itree.heading(k, text=t)
+            self.itree.column(k, width=w, anchor="e" if k in NUMF else "w")
+        vs2 = ttk.Scrollbar(bot, orient=tk.VERTICAL, command=self.itree.yview)
+        self.itree.configure(yscroll=vs2.set)
+        self.itree.pack(side=tk.LEFT, fill="both", expand=True); vs2.pack(side=tk.RIGHT, fill="y")
+        self.itree.bind("<Double-1>", lambda e: self.cell(self.itree, ICOLS, "transport_items", e))
+
+        foot = ttk.Frame(self, padding=(10, 2, 10, 8)); foot.pack(fill="x")
+        self.detail = ttk.Label(foot, text="", foreground="#333333"); self.detail.pack(side=tk.LEFT)
+        ttk.Button(foot, text="Закрыть", command=self.destroy).pack(side=tk.RIGHT)
+        self.bind("<Escape>", lambda e: self.destroy())
+        self.reload(); self.update_idletasks()
+        try: self.grab_set()
+        except tk.TclError: pass
+
+    # ---------- справочники ----------
+    def simple(self, table, title):
+        self.dir(table, title, [("name", "Наименование", 420), ("note", "Примечание", 320)])
+
+    def dir(self, table, title, fields):
+        DirDialog(self, self.conn, table, title, fields, on_changed=self.reload)
+
+    def orgs(self):
+        OrgsDialog(self, self.conn, on_changed=self.reload)
+
+    def org_id(self, name):
+        r = self.conn.execute("SELECT id FROM transport_orgs WHERE name=?", (name,)).fetchone()
+        return r["id"] if r else None
+
+    def addrs(self, org):
+        oid = self.org_id(org)
+        return [r["address"] for r in rows(self.conn, "transport_addresses", "org_id=?", (oid,))] if oid else []
+
+    def contacts(self, org):
+        oid = self.org_id(org)
+        return rows(self.conn, "transport_contacts", "org_id=?", (oid,)) if oid else []
+
+    def phone_of(self, org, contact):
+        for c in self.contacts(org):
+            if c["name"] == contact:
+                return c["phone"]
+        return ""
+
+    # ---------- данные ----------
+    def orders(self):
+        if self.v_proj.get() and self.project:
+            return rows(self.conn, "transport_orders", "project_name=?", (self.project,))
+        return rows(self.conn, "transport_orders")
+
+    def reload(self):
+        self.kill()
+        for i in self.tree.get_children(): self.tree.delete(i)
+        data = self.orders()
+        for r in data:
+            vals = []
+            for k, _, _ in OCOLS:
+                v = r.get(k, "")
+                vals.append(fmt(v) if k in NUMF else (v or ""))
+            self.tree.insert("", tk.END, iid=str(r["id"]), values=vals,
+                             tags=() if r.get("project_name") else ("nop",))
+        self.lbl.config(text="заявок: %d · мест: %d" % (
+            len(data), self.conn.execute("SELECT COUNT(*) c FROM transport_items").fetchone()["c"]))
+        if self._oid and self.tree.exists(str(self._oid)):
+            self.tree.selection_set(str(self._oid))
+        self.reload_items()
+
+    def reload_items(self):
+        for i in self.itree.get_children(): self.itree.delete(i)
+        if self._oid is None:
+            self.sum.config(text="выберите заявку"); self.detail.config(text=""); return
+        rs = rows(self.conn, "transport_items", "order_id=?", (self._oid,))
+        tw = tl = 0.0
+        mxw = mxh = 0.0
+        for r in rs:
+            self.itree.insert("", tk.END, iid=str(r["id"]), values=[
+                r["id"], r["order_id"], r["name"], fmt(r["weight"]), fmt(r["length"]),
+                fmt(r["width"]), fmt(r["height"]), r.get("note") or ""])
+            tw += num(r["weight"]); tl += num(r["length"])
+            mxw = max(mxw, num(r["width"])); mxh = max(mxh, num(r["height"]))
+        self.sum.config(text="мест: %d · вес: %s кг · сумма длин: %s м · макс Ш×В: %s×%s м" % (
+            len(rs), fmt(tw), fmt(tl), fmt(mxw), fmt(mxh)))
+        o = self.get(self._oid)
+        if o:
+            self.detail.config(text="Код %s · %s → %s · отправка %s %s · %s" % (
+                o["id"], o["from_org"] or "—", o["to_org"] or "—",
+                o["ship_date"] or "—", o["ship_time"] or "", o["project_name"] or "без проекта"))
+
+    def pick(self, e=None):
+        s = self.tree.selection()
+        self._oid = int(s[0]) if s else None
+        self.reload_items()
+
+    def get(self, rid):
+        r = self.conn.execute("SELECT * FROM transport_orders WHERE id=?", (rid,)).fetchone()
+        return dict(r) if r else None
+
+    def upd(self, table, rid, field, value):
+        self.conn.execute("UPDATE %s SET %s=? WHERE id=?" % (table, field), (value, rid))
+        self.conn.commit()
+        if table == "transport_orders":
+            o = self.get(rid)
+            if o: remember(self.conn, o)
+            self.reload()
+            if self.tree.exists(str(rid)): self.tree.selection_set(str(rid))
+        else:
+            self.reload_items()
+
+    # ---------- инлайн-правка ----------
+    def kill(self):
+        if self._ed is not None:
+            try: self._ed.destroy()
+            except Exception: pass
+            self._ed = None
+
+    def cell(self, tree, cols, table, e):
+        if tree.identify_region(e.x, e.y) != "cell": return
+        row = tree.identify_row(e.y); col = tree.identify_column(e.x)
+        if not row or not col: return
+        key = cols[int(col[1:]) - 1][0]
+        if key in ("id", "order_id"): return
+        box = tree.bbox(row, col)
+        if not box: return
+        x, y, w, h = box
+        self.kill(); rid = int(row)
+        rec = self.get(rid) if table == "transport_orders" else dict(
+            self.conn.execute("SELECT * FROM transport_items WHERE id=?", (rid,)).fetchone())
+        side = "from" if key.startswith("from_") else ("to" if key.startswith("to_") else None)
+
+        if key in DIR_OF or key.endswith("_addr") or key.endswith("_contact"):
+            if key in DIR_OF:
+                table_d, title = DIR_OF[key]
+                vals = ([r["number"] for r in rows(self.conn, "transport_cars")]
+                        if table_d == "transport_cars" else names(self.conn, table_d))
+            elif key.endswith("_addr"):
+                vals = self.addrs(rec[side + "_org"])
+            else:
+                vals = [c["name"] for c in self.contacts(rec[side + "_org"])]
+            fr = ttk.Frame(tree); fr.place(x=x, y=y, width=w, height=h)
+            cb = ttk.Combobox(fr, values=vals, state="readonly")
+            cb.set(rec.get(key) or ""); cb.pack(side=tk.LEFT, fill="both", expand=True)
+
+            def plus():
+                if key in DIR_OF:
+                    v = quick_add(self, self.conn, DIR_OF[key][0], cb.get())
+                    if v:
+                        self.kill(); self.upd(table, rid, key, v)
+                elif key.endswith("_addr"):
+                    oid = self.org_id(rec[side + "_org"])
+                    if oid is None:
+                        messagebox.showinfo("Адрес", "Сначала выберите организацию", parent=self); return
+                    v = quick_add(self, self.conn, "transport_orgs", "")
+                    win = tk.Toplevel(self); win.title("Новый адрес"); win.geometry("620x150")
+                    win.transient(self)
+                    ttk.Label(win, text="Адрес:").pack(padx=10, pady=(10, 2), anchor="w")
+                    ea = ttk.Entry(win, width=88); ea.pack(padx=10)
+                    def oka():
+                        a = ea.get().strip()
+                        if a:
+                            self.conn.execute("INSERT INTO transport_addresses (org_id,address) VALUES (?,?)", (oid, a))
+                            self.conn.commit(); win.destroy(); self.kill()
+                            self.upd(table, rid, key, a)
+                    ttk.Button(win, text="Сохранить", command=oka).pack(pady=8)
+                    win.grab_set()
+                else:
+                    oid = self.org_id(rec[side + "_org"])
+                    if oid is None:
+                        messagebox.showinfo("Контакт", "Сначала выберите организацию", parent=self); return
+                    win = tk.Toplevel(self); win.title("Новый контакт"); win.geometry("480x200")
+                    win.transient(self)
+                    ttk.Label(win, text="ФИО:").pack(padx=10, anchor="w")
+                    en = ttk.Entry(win, width=54); en.pack(padx=10)
+                    ttk.Label(win, text="Телефон:").pack(padx=10, anchor="w")
+                    ep = ttk.Entry(win, width=54); ep.pack(padx=10)
+                    def okc():
+                        n = en.get().strip()
+                        if n:
+                            self.conn.execute("INSERT INTO transport_contacts (org_id,name,phone) VALUES (?,?,?)",
+                                              (oid, n, ep.get().strip()))
+                            self.conn.commit(); win.destroy(); self.kill()
+                            self.upd(table, rid, key, n)
+                            self.upd(table, rid, side + "_phone", ep.get().strip())
+                    ttk.Button(win, text="Сохранить", command=okc).pack(pady=8)
+                    win.grab_set()
+
+            def sel(ev=None):
+                v = cb.get(); self.kill()
+                self.upd(table, rid, key, v)
+                if key in ("from_org", "to_org"):
+                    a = self.addrs(v); c = self.contacts(v)
+                    self.upd(table, rid, side + "_addr", a[0] if a else "")
+                    self.upd(table, rid, side + "_contact", c[0]["name"] if c else "")
+                    self.upd(table, rid, side + "_phone", c[0]["phone"] if c else "")
+                elif key.endswith("_contact"):
+                    self.upd(table, rid, side + "_phone", self.phone_of(rec[side + "_org"], v))
+                elif key == "driver":
+                    d = self.conn.execute("SELECT * FROM transport_drivers WHERE name=?", (v,)).fetchone()
+                    if d:
+                        for f, s in (("driver_phone", "phone"), ("driver_passport", "passport"),
+                                     ("driver_license", "license"), ("car_model", "car_model"),
+                                     ("car_number", "car_number")):
+                            self.upd(table, rid, f, d[s] or "")
+
+            ttk.Button(fr, text="+", width=2, command=plus).pack(side=tk.RIGHT)
+            cb.focus_set(); cb.bind("<<ComboboxSelected>>", sel)
+            cb.bind("<Escape>", lambda ev: self.kill())
+            self._ed = fr
+            return
+
+        ent = ttk.Entry(tree)
+        ent.insert(0, fmt(rec.get(key)) if key in NUMF else str(rec.get(key) or ""))
+        ent.select_range(0, tk.END); ent.place(x=x, y=y, width=w, height=h); ent.focus_set()
+
+        def commit(ev=None):
+            v = ent.get().strip()
+            val = num(v) if key in NUMF else v
+            if key in ("order_date", "ship_date"): val = pdate(v)
+            self.kill(); self.upd(table, rid, key, val)
+
+        ent.bind("<Return>", commit); ent.bind("<Tab>", commit)
+        ent.bind("<Escape>", lambda ev: self.kill()); ent.bind("<FocusOut>", commit)
+        self._ed = ent
+
+    # ---------- операции ----------
+    def add_order(self):
+        n = self.conn.execute("SELECT IFNULL(MAX(id),0)+1 n FROM transport_orders").fetchone()["n"]
+        self.conn.execute("""INSERT INTO transport_orders (id,order_date,payer,ship_time,send_type,
+                             delivery,packing,project_name,updated_at)
+                             VALUES (?,?,?,?,?,?,?,?,?)""",
+                          (n, TODAY(), 'ООО "ВЕКТОР ГРУПП"', "9:00", "Отдельная машина",
+                           "До двери", "Нет", self.project,
+                           datetime.now().strftime("%d.%m.%Y %H:%M:%S")))
+        self.conn.commit(); self._oid = n; self.reload(); self.edit_order()
+
+    def dup_order(self):
+        if self._oid is None:
+            messagebox.showwarning("Внимание", "Выберите заявку", parent=self); return
+        r = self.get(self._oid)
+        n = self.conn.execute("SELECT IFNULL(MAX(id),0)+1 n FROM transport_orders").fetchone()["n"]
+        keys = [k for k in r if k != "id"]
+        self.conn.execute("INSERT INTO transport_orders (id,%s) VALUES (?,%s)" % (
+            ",".join(keys), ",".join("?" for _ in keys)), [n] + [r[k] for k in keys])
+        for it in rows(self.conn, "transport_items", "order_id=?", (self._oid,)):
+            self.conn.execute("""INSERT INTO transport_items (order_id,name,weight,length,width,height,note)
+                                 VALUES (?,?,?,?,?,?,?)""",
+                              (n, it["name"], it["weight"], it["length"], it["width"], it["height"], it["note"]))
+        self.conn.commit(); self._oid = n; self.reload()
+
+    def del_order(self):
+        if self._oid is None: return
+        if messagebox.askyesno("Удалить", "Удалить заявку №%s и все её места?" % self._oid, parent=self):
+            self.conn.execute("DELETE FROM transport_orders WHERE id=?", (self._oid,))
+            self.conn.execute("DELETE FROM transport_items WHERE order_id=?", (self._oid,))
+            self.conn.commit(); self._oid = None; self.reload()
+
+    def add_item(self):
+        if self._oid is None:
+            messagebox.showwarning("Внимание", "Выберите заявку", parent=self); return
+        self.conn.execute("INSERT INTO transport_items (order_id,name) VALUES (?,?)", (self._oid, "Место"))
+        self.conn.commit(); self.reload_items()
+
+    def del_item(self):
+        s = self.itree.selection()
+        if s and messagebox.askyesno("Удалить", "Удалить место?", parent=self):
+            self.conn.execute("DELETE FROM transport_items WHERE id=?", (int(s[0]),))
+            self.conn.commit(); self.reload_items()
+
+    # ---------- карточка заказа ----------
+    def edit_order(self):
+        if self._oid is None:
+            messagebox.showwarning("Внимание", "Выберите заявку", parent=self); return
+        r = self.get(self._oid)
+        win = tk.Toplevel(self); win.title("Заявка №%s — все поля" % r["id"])
+        win.geometry("900x760"); win.transient(self)
+        nb = ttk.Notebook(win); nb.pack(fill="both", expand=True, padx=10, pady=8)
+        ents = {}
+
+        def block(title, keys):
+            f = ttk.Frame(nb, padding=12); nb.add(f, text="  " + title + "  ")
+            for i, k in enumerate(keys):
+                lab = next((t.replace(chr(10), " ") for kk, t, _ in OCOLS if kk == k), k)
+                ttk.Label(f, text=lab + ":").grid(row=i, column=0, sticky="w", pady=3)
+                if k in DIR_OF or k.endswith("_addr") or k.endswith("_contact"):
+                    if k in DIR_OF:
+                        td = DIR_OF[k][0]
+                        vals = ([x["number"] for x in rows(self.conn, "transport_cars")]
+                                if td == "transport_cars" else names(self.conn, td))
+                    elif k.endswith("_addr"):
+                        vals = self.addrs(r["from_org" if k.startswith("from") else "to_org"])
+                    else:
+                        vals = [c["name"] for c in self.contacts(r["from_org" if k.startswith("from") else "to_org"])]
+                    fr = ttk.Frame(f); fr.grid(row=i, column=1, columnspan=3, sticky="ew")
+                    cb = ttk.Combobox(fr, values=vals, width=62); cb.set(r.get(k) or "")
+                    cb.pack(side=tk.LEFT, fill="x", expand=True)
+                    ttk.Button(fr, text="+", width=2,
+                               command=lambda kk=k, c=cb: self._plus_into(win, kk, c, r)).pack(side=tk.RIGHT)
+                    ents[k] = cb
+                elif k in ("note", "driver_note", "driver_passport"):
+                    t = tk.Text(f, height=3, width=70); t.insert("1.0", r.get(k) or "")
+                    t.grid(row=i, column=1, columnspan=3, sticky="ew", pady=2); ents[k] = t
+                else:
+                    e = ttk.Entry(f, width=40)
+                    e.insert(0, fmt(r.get(k)) if k in NUMF else str(r.get(k) or ""))
+                    e.grid(row=i, column=1, columnspan=3, sticky="ew", pady=2); ents[k] = e
+            f.grid_columnconfigure(1, weight=1)
+
+        block("Основное", ["order_date", "payer", "ship_date", "ship_time", "send_type", "delivery",
+                           "places", "weight", "packing", "truck_type", "project_name"])
+        block("ОТКУДА", ["from_org", "from_addr", "from_contact", "from_phone"])
+        block("КУДА", ["to_org", "to_addr", "to_contact", "to_phone"])
+        block("Водитель и авто", ["driver", "driver_phone", "driver_passport", "driver_license",
+                                 "car_model", "car_number"])
+        block("Примечания", ["note", "driver_note"])
+
+        def save():
+            vals = {}
+            for k, w in ents.items():
+                v = w.get("1.0", tk.END).strip() if isinstance(w, tk.Text) else w.get().strip()
+                vals[k] = num(v) if k in NUMF else (pdate(v) if k in ("order_date", "ship_date") else v)
+            vals["updated_at"] = datetime.now().strftime("%d.%m.%Y %H:%M:%S")
+            self.conn.execute("UPDATE transport_orders SET %s WHERE id=?" % ",".join(
+                k + "=?" for k in vals), list(vals.values()) + [self._oid])
+            self.conn.commit()
+            remember(self.conn, self.get(self._oid))
+            win.destroy(); self.reload()
+
+        b = ttk.Frame(win, padding=(10, 0, 10, 10)); b.pack(fill="x")
+        ttk.Button(b, text="Сохранить", command=save).pack(side=tk.LEFT, padx=4)
+        ttk.Button(b, text="Отмена", command=win.destroy).pack(side=tk.LEFT, padx=4)
+        win.bind("<Escape>", lambda e: win.destroy()); win.grab_set()
+
+    def _plus_into(self, win, key, cb, rec):
+        if key in DIR_OF:
+            v = quick_add(win, self.conn, DIR_OF[key][0], cb.get())
+            if v:
+                td = DIR_OF[key][0]
+                cb["values"] = ([x["number"] for x in rows(self.conn, "transport_cars")]
+                                if td == "transport_cars" else names(self.conn, td))
+                cb.set(v)
+            return
+        side = "from" if key.startswith("from") else "to"
+        oid = self.org_id(rec[side + "_org"])
+        if oid is None:
+            messagebox.showinfo("Внимание", "Сначала выберите организацию", parent=win); return
+        w2 = tk.Toplevel(win); w2.title("Новая запись"); w2.geometry("560x190"); w2.transient(win)
+        ttk.Label(w2, text="Адрес:" if key.endswith("_addr") else "ФИО:").pack(padx=10, anchor="w")
+        e1 = ttk.Entry(w2, width=70); e1.pack(padx=10)
+        e2 = None
+        if key.endswith("_contact"):
+            ttk.Label(w2, text="Телефон:").pack(padx=10, anchor="w")
+            e2 = ttk.Entry(w2, width=70); e2.pack(padx=10)
+        def ok2():
+            v = e1.get().strip()
+            if not v: return
+            if key.endswith("_addr"):
+                self.conn.execute("INSERT INTO transport_addresses (org_id,address) VALUES (?,?)", (oid, v))
+                cb["values"] = self.addrs(rec[side + "_org"])
+            else:
+                ph = e2.get().strip() if e2 else ""
+                self.conn.execute("INSERT INTO transport_contacts (org_id,name,phone) VALUES (?,?,?)", (oid, v, ph))
+                cb["values"] = [c["name"] for c in self.contacts(rec[side + "_org"])]
+            self.conn.commit(); cb.set(v); w2.destroy()
+        ttk.Button(w2, text="Сохранить", command=ok2).pack(pady=8); w2.grab_set()
+
+    # ---------- импорт/экспорт ----------
+    def do_import(self):
+        o = find_file("ЗАКАЗ ТРАНСПОРТА.xlsx")
+        s = find_file("ЗАКАЗ ТРАНСПОРТА размеры.xlsx")
+        if not o:
+            o = filedialog.askopenfilename(parent=self, title="Файл ЗАКАЗ ТРАНСПОРТА.xlsx",
+                                           filetypes=[("Excel", "*.xlsx")])
+        if not s:
+            s = filedialog.askopenfilename(parent=self, title="Файл ЗАКАЗ ТРАНСПОРТА размеры.xlsx",
+                                           filetypes=[("Excel", "*.xlsx")])
+        try:
+            a, b = import_excel(self.conn, o, s, log=lambda m: None)
+        except Exception as e:
+            messagebox.showerror("Импорт", str(e), parent=self); return
+        self.reload()
+        messagebox.showinfo("Импорт", "Заявок: %d\nМест: %d" % (a, b), parent=self)
+
+    def export(self):
+        try:
+            import openpyxl
+            from openpyxl.styles import Font
+        except ImportError:
+            messagebox.showerror("Экспорт", "Нужен openpyxl", parent=self); return
+        p = filedialog.asksaveasfilename(parent=self, defaultextension=".xlsx",
+                                         initialfile="ЗАКАЗ_ТРАНСПОРТА.xlsx")
+        if not p: return
+        wb = openpyxl.Workbook(); ws = wb.active; ws.title = "ЗАКАЗ ТРАНСПОРТА"
+        ws.append([t.replace(chr(10), " ") for _, t, _ in OCOLS])
+        for c in ws[1]: c.font = Font(bold=True)
+        for r in self.orders():
+            ws.append([r.get(k) for k, _, _ in OCOLS])
+        ws2 = wb.create_sheet("размеры")
+        ws2.append([t for _, t, _ in ICOLS])
+        for c in ws2[1]: c.font = Font(bold=True)
+        for r in rows(self.conn, "transport_items"):
+            ws2.append([r.get(k) for k, _, _ in ICOLS])
+        ws.freeze_panes = "C2"
+        try:
+            wb.save(p); messagebox.showinfo("Экспорт", "Сохранено:\n" + p, parent=self)
+        except Exception as e:
+            messagebox.showerror("Экспорт", str(e), parent=self)
