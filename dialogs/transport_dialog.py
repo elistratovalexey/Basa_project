@@ -9,6 +9,31 @@ import zipfile
 import tkinter as tk
 from tkinter import ttk, messagebox, filedialog
 from datetime import datetime, date
+def project_names(db):
+    """Все проекты для выпадающего списка."""
+    fn = getattr(db, "get_projects", None)
+    if callable(fn):
+        try:
+            out = []
+            for r in fn():
+                if isinstance(r, str):
+                    v = r
+                else:
+                    try:
+                        d = dict(r)
+                        v = d.get("name") or d.get("project") or ""
+                    except Exception:
+                        v = r[0] if len(r) else ""
+                if v:
+                    out.append(str(v))
+            if out:
+                return sorted(set(out))
+        except Exception:
+            pass
+    try:
+        return [r[0] for r in db.conn.execute("SELECT name FROM projects ORDER BY name") if r[0]]
+    except Exception:
+        return []
 
 NL = chr(10)
 DFMT = "%d-%m-%y"
@@ -1288,8 +1313,10 @@ class TransportDialog(tk.Toplevel):
         if rec is None: return
         side = "from" if key.startswith("from_") else ("to" if key.startswith("to_") else None)
 
-        if key in DIR_OF or key.endswith("_addr") or key.endswith("_contact"):
-            if key in DIR_OF:
+        if key == "project_name" or key in DIR_OF or key.endswith("_addr") or key.endswith("_contact"):
+            if key == "project_name":
+                vals = project_names(self.db)
+            elif key in DIR_OF:
                 td = DIR_OF[key][0]
                 vals = ([x["number"] for x in sorted_rows(self.conn, "transport_cars", "number")]
                         if td == "transport_cars" else names(self.conn, td))
@@ -1354,7 +1381,8 @@ class TransportDialog(tk.Toplevel):
                                      ("car_number", "car_number")):
                             self.upd(table, rid, f, d[s] or "")
 
-            ttk.Button(fr, text="+", width=2, command=plus).pack(side=tk.RIGHT)
+            if key != "project_name":
+                ttk.Button(fr, text="+", width=2, command=plus).pack(side=tk.RIGHT)
             cb.focus_set(); cb.bind("<<ComboboxSelected>>", sel)
             cb.bind("<Escape>", lambda ev: self.kill())
             self._ed = fr
@@ -1706,8 +1734,10 @@ class TransportDialog(tk.Toplevel):
                     _cl.grid(row=i, column=1, columnspan=3, sticky="w", pady=2)
                     calc_lbl[k] = _cl
                     continue
-                if k in DIR_OF or k.endswith("_addr") or k.endswith("_contact"):
-                    if k in DIR_OF:
+                if k == "project_name" or k in DIR_OF or k.endswith("_addr") or k.endswith("_contact"):
+                    if k == "project_name":
+                        vals = project_names(self.db)
+                    elif k in DIR_OF:
                         td = DIR_OF[k][0]
                         vals = ([x["number"] for x in sorted_rows(self.conn, "transport_cars", "number")]
                                 if td == "transport_cars" else names(self.conn, td))
@@ -1718,8 +1748,9 @@ class TransportDialog(tk.Toplevel):
                     fr = ttk.Frame(f); fr.grid(row=i, column=1, columnspan=3, sticky="ew")
                     cb = ttk.Combobox(fr, values=vals, width=62); cb.set(r.get(k) or "")
                     cb.pack(side=tk.LEFT, fill="x", expand=True)
-                    ttk.Button(fr, text="+", width=2,
-                               command=lambda kk=k, c=cb: self._plus_into(win, kk, c, r)).pack(side=tk.RIGHT)
+                    if k != "project_name":
+                        ttk.Button(fr, text="+", width=2,
+                                   command=lambda kk=k, c=cb: self._plus_into(win, kk, c, r)).pack(side=tk.RIGHT)
                     ents[k] = cb
                     if k in ("from_org", "to_org"):
                         il = ttk.Label(f, text="", foreground="#666666")
