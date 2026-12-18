@@ -1092,6 +1092,7 @@ class TransportDialog(tk.Toplevel):
         self.bot.pack(fill="both", expand=True, padx=10, pady=4)
         bb = ttk.Frame(self.bot); bb.pack(fill="x")
         ttk.Button(bb, text="Добавить место", command=self.add_item).pack(side=tk.LEFT, padx=3)
+        ttk.Button(bb, text="Дублировать", command=self.dup_place).pack(side=tk.LEFT, padx=3)
         ttk.Button(bb, text="Удалить место", command=self.del_item).pack(side=tk.LEFT, padx=3)
         self.sum = ttk.Label(bb, text="", foreground="#0a58ca"); self.sum.pack(side=tk.RIGHT)
         self.itree = ttk.Treeview(self.bot, columns=[c[0] for c in ICOLS], displaycolumns=IVIS,
@@ -1135,10 +1136,135 @@ class TransportDialog(tk.Toplevel):
         return sorted_rows(self.conn, "transport_contacts", "name", "org_id=?", (oid,)) if oid else []
 
     def phone_of(self, org, contact):
-        for c in self.contacts(org):
-            if c["name"] == contact:
-                return c["phone"]
+        """Телефон: справочник организации -> любой контакт с ФИО -> история заявок."""
+        contact = str(contact or "").strip()
+        if not contact:
+            return ""
+        try:
+            for c in self.contacts(org):
+                if c["name"] == contact and str(c.get("phone") or "").strip():
+                    return str(c["phone"]).strip()
+        except Exception:
+            pass
+        try:
+            r = self.conn.execute(
+                "SELECT phone FROM transport_contacts WHERE name=? AND IFNULL(phone,'')<>'' "
+                "ORDER BY id DESC LIMIT 1", (contact,)).fetchone()
+            if r:
+                return str(r[0]).strip()
+        except Exception:
+            pass
+        for side in ("from", "to"):
+            try:
+                r = self.conn.execute(
+                    "SELECT %s_phone p FROM transport_orders WHERE %s_contact=? "
+                    "AND IFNULL(%s_phone,'')<>'' ORDER BY id DESC LIMIT 1" % (side, side, side),
+                    (contact,)).fetchone()
+                if r:
+                    return str(r[0]).strip()
+            except Exception:
+                pass
         return ""
+
+    def _store_phones(self, vals):
+        """Сохранить введённые телефоны в справочник контактов."""
+        for side in ("from", "to"):
+            org = str(vals.get(side + "_org") or "").strip()
+            name = str(vals.get(side + "_contact") or "").strip()
+            ph = str(vals.get(side + "_phone") or "").strip()
+            if not (org and name and ph):
+                continue
+            try:
+                oid = self.org_id(org) or add_simple(self.conn, "transport_orgs", org)
+                if not oid:
+                    continue
+                r = self.conn.execute("SELECT id, phone FROM transport_contacts "
+                                      "WHERE org_id=? AND name=?", (oid, name)).fetchone()
+                if r:
+                    if not str(r["phone"] or "").strip():
+                        self.conn.execute("UPDATE transport_contacts SET phone=? WHERE id=?",
+                                          (ph, r["id"]))
+                else:
+                    self.conn.execute("INSERT INTO transport_contacts (org_id,name,phone) "
+                                      "VALUES (?,?,?)", (oid, name, ph))
+            except Exception:
+                pass
+        try:
+            self.conn.commit()
+        except Exception:
+            pass
+
+    def _place_tree(self):
+        """Найти таблицу мест по набору колонок."""
+        need = {"weight", "length", "width", "height"}
+        for name in vars(self):
+            try:
+                w = getattr(self, name)
+            except Exception:
+                continue
+            if isinstance(w, ttk.Treeview):
+                try:
+                    cols = {str(c) for c in w["columns"]}
+                except Exception:
+                    continue
+                if need <= cols:
+                    return w
+        return None
+
+    def dup_place(self):
+        """Дублировать выбранное место."""
+        tv = self._place_tree()
+        if tv is None:
+            messagebox.showwarning("Внимание", "Таблица мест не найдена", parent=self)
+            return
+        sel = tv.selection()
+        if not sel:
+            messagebox.showwarning("Внимание", "Выберите место в таблице", parent=self)
+            return
+        rid = None
+        try:
+            rid = int(sel[0])
+            if not self.conn.execute("SELECT id FROM transport_items WHERE id=?", (rid,)).fetchone():
+                rid = None
+        except Exception:
+            rid = None
+        if rid is None:
+            for v in (tv.item(sel[0]).get("values") or ()):
+                try:
+                    cand = int(str(v).strip())
+                except Exception:
+                    continue
+                if self.conn.execute("SELECT id FROM transport_items WHERE id=?", (cand,)).fetchone():
+                    rid = cand
+                    break
+        if rid is None:
+            messagebox.showwarning("Внимание", "Не удалось определить место", parent=self)
+            return
+        d = dict(self.conn.execute("SELECT * FROM transport_items WHERE id=?", (rid,)).fetchone())
+        keys = [k for k in d if k != "id"]
+        self.conn.execute("INSERT INTO transport_items (%s) VALUES (%s)" % (
+            ",".join(keys), ",".join("?" for _ in keys)), [d[k] for k in keys])
+        self.conn.commit()
+        new_id = self.conn.execute("SELECT last_insert_rowid() i").fetchone()["i"]
+        try:
+            sync_totals(self.conn, d.get("order_id"))
+        except Exception:
+            pass
+        for meth in ("_reload_places", "reload_places", "_places_reload",
+                     "_fill_places", "reload_items", "reload"):
+            fn = getattr(self, meth, None)
+            if callable(fn):
+                try:
+                    fn()
+                except Exception:
+                    pass
+                break
+        try:
+            if tv.exists(str(new_id)):
+                tv.selection_set(str(new_id))
+                tv.see(str(new_id))
+        except Exception:
+            pass
 
     def orders(self):
         if self.v_proj.get() and self.project:
@@ -1821,6 +1947,7 @@ class TransportDialog(tk.Toplevel):
                 k + "=?" for k in vals), list(vals.values()) + [self._oid])
             self.conn.commit()
             remember(self.conn, self.get(self._oid))
+            self._store_phones(vals)
             sync_totals(self.conn, self._oid)
             win.destroy(); self.reload()
 
@@ -1863,9 +1990,10 @@ class TransportDialog(tk.Toplevel):
                 wa.set(a[0])
             if fill and c and wc is not None:
                 wc.set(c[0]["name"])
-                if wp is not None and hasattr(wp, "delete"):
+                ph = self.phone_of(org, c[0]["name"])
+                if wp is not None and hasattr(wp, "delete") and ph:
                     wp.delete(0, tk.END)
-                    wp.insert(0, c[0]["phone"] or "")
+                    wp.insert(0, ph)
         except Exception:
             pass
 
