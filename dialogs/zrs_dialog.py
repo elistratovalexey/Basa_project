@@ -154,55 +154,95 @@ def uniq(conn, field):
 
 
 def build_zrs_xlsx(path, r):
-    """Файл в точности по образцу ЗРС_*.xlsx (Лист1 + Лист2 + Лист3)."""
+    """Форма ЗРС точно по образцу: жёлтая шапка, рамки C1:H3, тексты в колонке A."""
     import openpyxl
-    from openpyxl.styles import Font, Alignment
+    from openpyxl.styles import Font, Alignment, PatternFill, Border, Side
+    from datetime import datetime as _dt
     wb = openpyxl.Workbook()
     ws = wb.active
     ws.title = "Лист1"
+    thin = Side(style="thin", color="000000")
+    box = Border(left=thin, right=thin, top=thin, bottom=thin)
+    yellow = PatternFill("solid", fgColor="FFFF00")
+    f9 = Font(name="Arial", size=9)
+    f9b = Font(name="Arial", size=9, bold=True)
+    f10 = Font(name="Arial", size=10)
+    f11b = Font(name="Arial", size=11, bold=True)
+    right = Alignment(horizontal="right", vertical="center")
+    ctr = Alignment(horizontal="center", vertical="center", wrap_text=True)
+    left = Alignment(horizontal="left", vertical="center", wrap_text=True)
+    wrap = Alignment(horizontal="left", vertical="top", wrap_text=True)
+
     ws["A1"] = "от " + _genitive(r.get("author") or "")
-    heads = ["ответственный", "контрагент", "наименование платежа", "сумма", "дата оплаты", "комментарий"]
+    ws["A1"].font = f10
+    ws["A1"].alignment = right
+
+    heads = ["ответственный", "контрагент", "наименование платежа",
+             "сумма", "дата оплаты", "комментарий"]
     for i, h in enumerate(heads):
         c = ws.cell(1, 3 + i, h)
-        c.font = Font(bold=True)
-        c.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
-    lines = [x.strip() for x in (r.get("to_whom") or "").split("\n") if x.strip()]
+        c.font = f9b
+        c.fill = yellow
+        c.alignment = ctr
+        c.border = box
+
+    lines = [x.strip() for x in str(r.get("to_whom") or "").split("\n") if x.strip()]
     ws["A2"] = lines[0] if lines else "руководителя проектов"
-    if len(lines) > 1:
-        ws["A3"] = lines[1]
+    ws["A3"] = lines[1] if len(lines) > 1 else "руководителю отдела Кудрявицкому А.Е."
+    for a in ("A2", "A3"):
+        ws[a].font = f10
+        ws[a].alignment = right
+
     vals = [r.get("responsible"), r.get("counterparty"), r.get("payment_name"),
-            num(r.get("amount")), xl_date(r.get("pay_date")), r.get("comment")]
+            num(r.get("amount")), None, r.get("comment")]
     for i, v in enumerate(vals):
-        ws.cell(2, 3 + i, v)
-    a = ws.cell(2, 6)
-    a.number_format = '#,##0.00 ₽' if num(r.get("amount")) != int(num(r.get("amount"))) else '#,##0 ₽'
-    a.font = Font(bold=True)
-    ws.cell(2, 7).alignment = Alignment(horizontal="center")
+        c = ws.cell(2, 3 + i, v)
+        c.font = f9
+        c.border = box
+        c.alignment = left
+    cf = ws.cell(2, 6)
+    cf.number_format = '#,##0.00 ₽' if num(r.get("amount")) != int(num(r.get("amount"))) else '#,##0 ₽'
+    cf.font = f9b
+    cf.border = box
+    cf.alignment = Alignment(horizontal="right", vertical="center")
+    cg = ws.cell(2, 7)
+    d = pdate(r.get("pay_date"))
+    try:
+        cg.value = _dt.strptime(d, DFMT)
+        cg.number_format = "dd-mm-yy"
+    except Exception:
+        cg.value = d
+    cg.font = f9
+    cg.border = box
+    cg.alignment = Alignment(horizontal="center", vertical="center")
+    for col in range(3, 9):
+        ws.cell(3, col).border = box
+        ws.cell(3, col).font = f9
 
     ws["A6"] = "ЗРС"
-    ws["A6"].font = Font(bold=True, size=14)
-    blocks = [(7, "Ситуация: " + (r.get("situation") or "")),
-              (10, "Подробности:"),
-              (11, r.get("details") or ""),
-              (14, "Решение: " + (r.get("decision") or ""))]
-    for row, text in blocks:
-        ws.cell(row, 1, text)
-        ws.merge_cells(start_row=row, start_column=1, end_row=row, end_column=8)
-        al = Alignment(wrap_text=True, vertical="top")
-        ws.cell(row, 1).alignment = al
-        n = max(1, len(text) // 110 + text.count("\n") + 1)
-        ws.row_dimensions[row].height = max(18, 15 * n)
-    ws.cell(10, 1).font = Font(bold=True)
-    sign = "СОГЛАСОВАНО:" + " " * 77 + "НЕ СОГЛАСОВАНО:"
-    if (r.get("approved") or "").upper().startswith("СОГЛАС") and r.get("approved_by"):
-        sign = "СОГЛАСОВАНО: " + r["approved_by"] + " " * 25 + "НЕ СОГЛАСОВАНО:"
-    ws.cell(24, 1, sign)
-    ws.merge_cells(start_row=24, start_column=1, end_row=24, end_column=8)
-    ws.cell(26, 1, (r.get("approved") or "") + ("  ·  " + r["approved_by"] if r.get("approved_by") else ""))
-    for col, w in (("A", 30), ("B", 3), ("C", 20), ("D", 34), ("E", 30), ("F", 18), ("G", 15), ("H", 26)):
+    ws["A6"].font = f11b
+    ws["A6"].alignment = Alignment(horizontal="center", vertical="center")
+
+    for row, text in ((7, "Ситуация: " + str(r.get("situation") or "")),
+                      (9, "Подробности:"),
+                      (10, str(r.get("details") or "")),
+                      (12, "Решение: " + str(r.get("decision") or ""))):
+        c = ws.cell(row, 1, text)
+        c.font = f10
+        c.alignment = wrap
+        n = max(1, len(text) // 95 + text.count("\n") + 1)
+        ws.row_dimensions[row].height = 15 * n
+
+    ws["A20"] = "СОГЛАСОВАНО:" + " " * 95 + "НЕ СОГЛАСОВАНО:"
+    ws["A20"].font = f10
+    ws["A20"].alignment = Alignment(horizontal="left", vertical="center")
+
+    for col, w in (("A", 85), ("B", 3), ("C", 13), ("D", 12),
+                 ("E", 28), ("F", 13), ("G", 13), ("H", 15)):
         ws.column_dimensions[col].width = w
-    ws.row_dimensions[1].height = 30
-    ws.row_dimensions[2].height = 30
+    for rr in (1, 2, 3):
+        ws.row_dimensions[rr].height = 16
+    ws.row_dimensions[6].height = 18
     wb.create_sheet("Лист2")
     wb.create_sheet("Лист3")
     wb.save(path)
