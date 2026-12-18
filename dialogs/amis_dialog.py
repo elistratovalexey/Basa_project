@@ -956,7 +956,7 @@ class AmisDialog(tk.Toplevel):
                               tags=(tag,) if tag else ())
             tq += num(r.get("qty"))
             nw += 1 if r.get("written_off") else 0
-        self.sum.config(text='позиций: %d · количество: %s · списано: %d' % (len(rs), fmt(tq)))
+        self.sum.config(text='позиций: %d · количество: %s' % (len(rs), fmt(tq)))
         t = self.trip(self._tid) if self._tid else None
         if t:
             self.detail.config(text="Код %s · %s · проект: %s · привёз %s · получил %s" % (
@@ -1261,7 +1261,7 @@ class AmisDialog(tk.Toplevel):
                     "да" if r["written_off"] else "нет", r["supplier"], r["manufacturer"]),
                     tags=("wo",) if r["written_off"] else ())
                 tq += num(r["qty"]); nw += 1 if r["written_off"] else 0
-            tot.config(text='позиций: %d · количество: %s · списано: %d' % (len(rs), fmt(tq)))
+            tot.config(text='позиций: %d · количество: %s' % (len(rs), fmt(tq)))
             if count_lbl is not None:
                 try: count_lbl.config(text="Позиций с этой датой: %d" % len(rs))
                 except Exception: pass
