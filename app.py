@@ -100,6 +100,15 @@ tk.Toplevel.grab_set = _safe_toplevel_grab_set
 
 
 class ProjectManagerApp:
+    def open_zrs(self):
+        """ЗРС — заявки на расходование средств."""
+        try:
+            from dialogs.zrs_dialog import ZrsDialog
+        except ImportError as e:
+            messagebox.showerror("ЗРС", "Модуль недоступен: " + str(e))
+            return
+        ZrsDialog(self.root, self.db_manager,
+                  getattr(self, "current_project", "") or "", self)
     def _ensure_module_buttons(self):
         """Пересоздаёт кнопки модулей, если панель была перестроена."""
         try:
@@ -558,6 +567,8 @@ class ProjectManagerApp:
         # === Кнопка ЗАКАЗЫ перенесена сюда из вкладки «Закупки» ===
         ttk.Button(nav, text="ЗАКАЗЫ", style='Orders.TButton',
                    command=self.show_orders).pack(side=tk.LEFT, padx=10)
+        ttk.Button(_row2, text="ЗРС", style='Orders.TButton',
+                   command=self.open_zrs).pack(side=tk.LEFT, padx=3)
         _row2 = ttk.Frame(nav)
         _row2.pack(fill='x', padx=2, pady=(6, 2))
         ttk.Button(_row2, text="ОТВЕЗ в АМИС", style='Orders.TButton',

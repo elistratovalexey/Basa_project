@@ -8,6 +8,16 @@ from tkinter import ttk, messagebox, filedialog
 from datetime import datetime
 
 from tabs.base import BaseTab
+def _ensure_payer(conn):
+    try:
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(plan_fact_links)")}
+        if "payer" not in cols:
+            conn.execute("ALTER TABLE plan_fact_links ADD COLUMN payer TEXT DEFAULT ''")
+            conn.execute("UPDATE plan_fact_links SET payer=? WHERE IFNULL(payer,'')=''",
+                         ('ООО "ВЕКТОР ГРУПП"',))
+            conn.commit()
+    except Exception:
+        pass
 
 UNITS = ["Календарные дни", "Рабочие дни", "Недели"]
 LINK_LABELS = {"FS": "FS · окончание→начало", "SS": "SS · начало→начало",
@@ -124,6 +134,7 @@ class PlanFactTab(BaseTab):
         self._work_names = {}
         self._pf_inline = None
         self.create_ui()
+        _ensure_payer(self.db_manager.conn)
 
     # ==================================================================
     def create_ui(self):
@@ -287,6 +298,7 @@ class PlanFactTab(BaseTab):
         self.tree = ttk.Treeview(tf, columns=cols, show="tree headings", height=13)
         self.tree.heading("#0", text="")
         self.tree.column("#0", width=28, stretch=False)
+        ("payer", "Плательщик", 175),
         heads = [("num", "№", 42), ("name", "Наименование работ", 240), ("sub", "Подпроект", 105),
                  ("type", "Тип", 95), ("resp", "Ответственный", 115), ("status", "Статус", 95),
                  ("sp", "Начало план", 85), ("sf", "Начало факт", 85), ("dur", "Выполнение", 100),

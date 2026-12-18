@@ -24,6 +24,22 @@ class CorrespondenceTab(BaseTab):
         self._busy = False
         self._mail_inline = None
         self.create_ui()
+        # --- Плательщик: выпадающий список из двух значений ---
+        try:
+            from dialogs.pru_payer import install as _pru_install, add_button as _pru_btn
+            def _pru_proj():
+                return getattr(getattr(self, "app", None), "current_project", "") or ""
+            def _pru_num(vals, iid):
+                for v in list(vals):
+                    t = str(v).strip()
+                    if t.isdigit():
+                        return t
+                return str(iid) if iid else None
+            self._pru_old_dbl = self.on_tree_double_click
+            _pru_install(self, self.tree, _pru_proj, _pru_num)
+            _pru_btn(self, self.tree)
+        except Exception as _e:
+            print("Плательщик:", _e)
 
     # ==================================================================
     def create_ui(self):
