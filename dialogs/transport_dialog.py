@@ -1388,7 +1388,14 @@ class TransportDialog(tk.Toplevel):
             self._ed = fr
             return
 
-        ent = ttk.Entry(tree)
+        if key in DATEF:
+            try:
+                from dialogs.date_entry import DateEntry
+                ent = DateEntry(tree, width=8)
+            except Exception:
+                ent = ttk.Entry(tree)
+        else:
+            ent = ttk.Entry(tree)
         if key in NUMF:
             cur = fmt(rec.get(key))
         elif key in DATEF:
@@ -1413,7 +1420,9 @@ class TransportDialog(tk.Toplevel):
             self.kill(); self.upd(table, rid, key, val)
 
         ent.bind("<Return>", commit); ent.bind("<Tab>", commit)
-        ent.bind("<Escape>", lambda ev: self.kill()); ent.bind("<FocusOut>", commit)
+        ent.bind("<Escape>", lambda ev: self.kill())
+        if not hasattr(ent, "entry"):
+            ent.bind("<FocusOut>", commit)
         self._ed = ent
 
     def add_order(self):
@@ -1765,12 +1774,19 @@ class TransportDialog(tk.Toplevel):
                 elif k in ("note", "driver_note", "driver_passport"):
                     t = tk.Text(f, height=3, width=70); t.insert("1.0", r.get(k) or "")
                     t.grid(row=i, column=1, columnspan=3, sticky="ew", pady=2); ents[k] = t
+                elif k in DATEF:
+                    try:
+                        from dialogs.date_entry import DateEntry
+                        e = DateEntry(f, width=36)
+                    except Exception:
+                        e = ttk.Entry(f, width=40)
+                    e.delete(0, tk.END)
+                    e.insert(0, pdate(r.get(k)))
+                    e.grid(row=i, column=1, columnspan=3, sticky="ew", pady=2); ents[k] = e
                 else:
                     e = ttk.Entry(f, width=40)
                     if k in NUMF:
                         v = fmt(r.get(k))
-                    elif k in DATEF:
-                        v = pdate(r.get(k))
                     elif k == "ship_time":
                         v = ptime(r.get(k))
                     else:
