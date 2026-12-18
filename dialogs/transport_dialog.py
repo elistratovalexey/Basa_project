@@ -1112,6 +1112,11 @@ class TransportDialog(tk.Toplevel):
         self.reload(); self.update_idletasks()
         try: self.grab_set()
         except tk.TclError: pass
+        try:
+            from dialogs.places_order import install as _po
+            self.after(150, lambda: _po(self, self))
+        except Exception as _e:
+            print("порядок мест:", _e)
 
     def simple(self, table, title):
         self.dir(table, title, [("name", "Наименование", 430), ("note", "Примечание", 330)])
@@ -1487,6 +1492,11 @@ class TransportDialog(tk.Toplevel):
                         self.upd(table, rid, key, v)
                         self.upd(table, rid, side + "_phone", ph)
                 ttk.Button(win, text="Сохранить", command=ok).pack(pady=8)
+                try:
+                    from dialogs.places_order import install as _po_win
+                    win.after(150, lambda: _po_win(win, self))
+                except Exception:
+                    pass
                 win.grab_set()
 
             def sel(ev=None):
@@ -1955,6 +1965,11 @@ class TransportDialog(tk.Toplevel):
         ttk.Button(b, text="Сохранить", command=save).pack(side=tk.LEFT, padx=4)
         ttk.Button(b, text="Заявка в Word", command=lambda: (save(), self.make_request())).pack(side=tk.LEFT, padx=4)
         ttk.Button(b, text="Отмена", command=win.destroy).pack(side=tk.LEFT, padx=4)
+        try:
+            from dialogs.places_order import install as _po_win
+            win.after(150, lambda: _po_win(win, self))
+        except Exception:
+            pass
         win.bind("<Escape>", lambda e: win.destroy()); win.grab_set()
 
     def _cur_org(self, src, side):
