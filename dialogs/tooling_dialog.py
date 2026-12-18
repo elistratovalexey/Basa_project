@@ -125,11 +125,11 @@ class ToolingCalcDialog(tk.Toplevel):
         self.lbl = ttk.Label(bar, text="", foreground="#0a58ca")
         self.lbl.pack(side=tk.RIGHT)
 
-        top = ttk.LabelFrame(self, text="Расчёт себестоимости · двойной клик по ячейке — правка · в «Заказчике» и «Менеджере» есть кнопка +",
+        top = ttk.LabelFrame(self, text="Расчёт себестоимости · двойной клик — правка · Ctrl/Shift — несколько строк для экспорта · в «Заказчике» и «Менеджере» есть кнопка +",
                              padding=6)
         top.pack(fill="both", expand=True, padx=10, pady=4)
         self.tree = ttk.Treeview(top, columns=[c[0] for c in COLS], show="headings",
-                                 height=12, style="Tool.Treeview")
+                                 height=12, style="Tool.Treeview", selectmode="extended")
         for k, t, w in COLS:
             self.tree.heading(k, text=t)
             self.tree.column(k, width=w, anchor="w" if k in LEFT_KEYS else "e")
@@ -171,7 +171,7 @@ class ToolingCalcDialog(tk.Toplevel):
         foot.pack(fill="x")
         ttk.Label(foot, foreground="gray", justify="left",
                   text="Стоимость = количество × ставка (своя для позиции либо из «Настроек»). Итого с/с × коэфф.себестоимости × коэфф.продажи = цена без НДС; "
-                       "цена с НДС = без НДС × (1 + НДС/100).\nЖёлтая строка — не заполнен заказчик или менеджер."
+                       "цена с НДС = без НДС × (1 + НДС/100).\nЖёлтая строка — не заполнен заказчик или менеджер. Ctrl/Shift — выделить несколько строк: «Экспорт в Excel» выгрузит только их, внизу листа будет строка ИТОГО."
                   ).pack(side=tk.LEFT)
         ttk.Button(foot, text="Закрыть", command=self.destroy).pack(side=tk.RIGHT)
         self.bind("<Escape>", lambda e: self.destroy())
@@ -323,6 +323,7 @@ class ToolingCalcDialog(tk.Toplevel):
     def reload(self):
         self._kill_editor()
         self._load_refs()
+        keep = [i for i in self.tree.selection() if str(i) != "__sum"]
         for t in (self.tree, self.ftree):
             for i in t.get_children():
                 t.delete(i)
@@ -368,6 +369,11 @@ class ToolingCalcDialog(tk.Toplevel):
         self.lbl.config(text="позиций: %d · продажа без НДС: %s · с НДС: %s" % (
             len(data), money(sums.get("sale", 0)),
             money(sums.get("sale", 0) * (1 + self.s["vat"] / 100.0))))
+        if keep:
+            ok = [i for i in keep if self.tree.exists(i)]
+            if ok:
+                self.tree.selection_set(ok)
+                self.tree.see(ok[0])
         self._sync_sel()
 
     def _sync_sel(self, e=None):
@@ -816,22 +822,44 @@ class ToolingCalcDialog(tk.Toplevel):
     def export(self):
         try:
             import openpyxl
-            from openpyxl.styles import Font, Alignment
+            from openpyxl.styles import Font, Alignment, PatternFill
             from openpyxl.utils import get_column_letter
         except ImportError:
             messagebox.showerror("Экспорт", "Нужен openpyxl: pip install openpyxl", parent=self)
             return
+        ids = set()
+        for i in self.tree.selection():
+            if str(i) == "__sum":
+                continue
+            try:
+                ids.add(int(i))
+            except Exception:
+                pass
+        allrows = self.rows()
+        data = [r for r in allrows if r["id"] in ids] if ids else allrows
+        if not data:
+            messagebox.showwarning("Экспорт", "Нет строк для выгрузки", parent=self)
+            return
+        part = bool(ids) and len(data) < len(allrows)
+        default = ("Расчет_оснастки_выборка_%d.xlsx" % len(data)) if part else "Расчет_оснастки.xlsx"
         path = filedialog.asksaveasfilename(parent=self, defaultextension=".xlsx",
-                                            initialfile="Расчет_оснастки.xlsx")
+                                            initialfile=default)
         if not path:
             return
+        bold = Font(bold=True)
+        fill = PatternFill("solid", fgColor="E8F0FE")
         wb = openpyxl.Workbook()
         sh = wb.active
         sh.title = "Настройки"
         for i, (k, lab) in enumerate(SET_LABELS, start=1):
             sh.cell(i, 1, lab)
             sh.cell(i, 2, self.s[k])
+        sh.cell(len(SET_LABELS) + 2, 1, "Выгружено позиций")
+        sh.cell(len(SET_LABELS) + 2, 2, len(data))
+        sh.cell(len(SET_LABELS) + 3, 1, "Режим выгрузки")
+        sh.cell(len(SET_LABELS) + 3, 2, "выбранные строки" if part else "все строки")
         sh.column_dimensions["A"].width = 42
+
         ws = wb.create_sheet("Расчеты")
         h1 = ["Заказчик", "Менеджер", "№", "Наименование", "Изготовление",
               "Конструктор", "", "Прижимы", "", "Пневматика", "", "Мотор", "",
@@ -846,16 +874,18 @@ class ToolingCalcDialog(tk.Toplevel):
         ws.append(h2)
         for row in (1, 2):
             for c in ws[row]:
-                c.font = Font(bold=True)
+                c.font = bold
                 c.alignment = Alignment(horizontal="center", wrap_text=True)
             ws.row_dimensions[row].height = 34
+
         fs = wb.create_sheet("Итоговая цена")
         fs.append(["Заказчик", "Менеджер", "№", "Наименование", "Цена без НДС",
                    "Цена с НДС", "СРОК кол-во", "СРОК единицы", "Примечание"])
         for c in fs[1]:
-            c.font = Font(bold=True)
+            c.font = bold
+
         r = 3
-        for it in self.rows():
+        for it in data:
             cn = self.cust_name(it.get("customer_id"))
             mn = self.mgr_name(it.get("manager_id"))
             ws.cell(r, 1, cn)
@@ -890,6 +920,23 @@ class ToolingCalcDialog(tk.Toplevel):
             fs.cell(fr, 8, it["term_unit"])
             fs.cell(fr, 9, it["note"])
             r += 1
+        last = r - 1
+
+        ws.cell(r, 4, "ИТОГО")
+        for col in (6, 8, 10, 12, 14, 16, 18, 20, 22,
+                    7, 9, 11, 13, 15, 17, 19, 21, 23, 24, 25):
+            L = get_column_letter(col)
+            ws.cell(r, col, "=SUM(%s3:%s%d)" % (L, L, last))
+        for c in ws[r]:
+            c.font = bold
+            c.fill = fill
+        fs.cell(last, 4, "ИТОГО")
+        fs.cell(last, 5, "=SUM(E2:E%d)" % (last - 1))
+        fs.cell(last, 6, "=SUM(F2:F%d)" % (last - 1))
+        for c in fs[last]:
+            c.font = bold
+            c.fill = fill
+
         for row in ws.iter_rows(min_row=3):
             for c in row:
                 if c.column in (7, 9, 11, 13, 15, 17, 19, 21, 22, 23, 24, 25):
@@ -908,6 +955,9 @@ class ToolingCalcDialog(tk.Toplevel):
         ws.freeze_panes = "F3"
         try:
             wb.save(path)
-            messagebox.showinfo("Экспорт", "Сохранено:\n" + path, parent=self)
+            messagebox.showinfo("Экспорт",
+                                "Сохранено:\n" + path + "\n\nПозиций: %d (%s)" % (
+                                    len(data), "выбранные строки" if part else "все строки") +
+                                "\nВнизу обоих листов — строка ИТОГО.", parent=self)
         except Exception as e:
             messagebox.showerror("Экспорт", str(e), parent=self)
