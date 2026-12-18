@@ -5,6 +5,16 @@ import re
 import tkinter as tk
 from tkinter import ttk, messagebox, filedialog
 from datetime import datetime, date
+def _zrs_filename(r):
+    """ЗРС_<№>_<наименование платежа> <проект>.xlsx — как в образцах."""
+    pay = str(r.get("payment_name") or "платёж").strip()
+    proj = str(r.get("project_name") or "").strip()
+    base = "ЗРС_%s_%s" % (r.get("num") or 0, pay)
+    if proj and proj.lower() not in base.lower():
+        base += " " + proj
+    base = re.sub(r'[<>:"/\\|?*\r\n\t]', "-", base)
+    base = re.sub(r"\s+", " ", base).strip(" .")
+    return base[:150] + ".xlsx"
 def _suppliers(db):
     out = []
     for m in ("get_suppliers", "get_all_suppliers"):
@@ -230,14 +240,14 @@ def build_zrs_xlsx(path, r):
         c = ws.cell(row, 1, text)
         c.font = f10
         c.alignment = wrap
-        n = max(1, len(text) // 95 + text.count("\n") + 1)
+        n = max(1, len(text) // 112 + text.count("\n") + 1)
         ws.row_dimensions[row].height = 15 * n
 
     ws["A20"] = "СОГЛАСОВАНО:" + " " * 95 + "НЕ СОГЛАСОВАНО:"
     ws["A20"].font = f10
     ws["A20"].alignment = Alignment(horizontal="left", vertical="center")
 
-    for col, w in (("A", 85), ("B", 3), ("C", 13), ("D", 12),
+    for col, w in (("A", 116.14), ("B", 3), ("C", 13), ("D", 12),
                  ("E", 28), ("F", 13), ("G", 13), ("H", 15)):
         ws.column_dimensions[col].width = w
     for rr in (1, 2, 3):
@@ -543,7 +553,7 @@ class ZrsDialog(tk.Toplevel):
         r = self.get(self._id)
         d = filedialog.askdirectory(parent=self, title="Папка для сохранения ЗРС")
         if not d: return
-        name = "ЗРС_%s_%s.xlsx" % (r["num"], r["payment_name"] or "платёж")
+        name = _zrs_filename(r)
         name = re.sub(r'[<>:"/\\|?*]', "-", name).strip()
         path = os.path.join(d, name)
         try:
@@ -560,7 +570,7 @@ class ZrsDialog(tk.Toplevel):
         if not d: return
         n = 0
         for r in self.data():
-            name = re.sub(r'[<>:"/\\|?*]', "-", "ЗРС_%s_%s.xlsx" % (r["num"], r["payment_name"] or "платёж")).strip()
+            name = re.sub(r'[<>:"/\\|?*]', "-", _zrs_filename(r)).strip()
             try:
                 build_zrs_xlsx(os.path.join(d, name), r)
                 n += 1
