@@ -1117,6 +1117,11 @@ class TransportDialog(tk.Toplevel):
             self.after(150, lambda: _po(self, self))
         except Exception as _e:
             print("порядок мест:", _e)
+        try:
+            from dialogs.phone_autofill import hook as _ph_hook
+            _ph_hook(self)
+        except Exception as _e:
+            print("автоподстановка телефона:", _e)
 
     def simple(self, table, title):
         self.dir(table, title, [("name", "Наименование", 430), ("note", "Примечание", 330)])
