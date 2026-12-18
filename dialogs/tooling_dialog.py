@@ -206,6 +206,9 @@ class ToolingCalcDialog(tk.Toplevel):
         for _rk, _sk, _u in RATE_OF.values():
             if _rk not in have:
                 c.execute("ALTER TABLE tooling_items ADD COLUMN %s REAL DEFAULT NULL" % _rk)
+        for _kk in ("k_cost", "k_sale"):
+            if _kk not in have:
+                c.execute("ALTER TABLE tooling_items ADD COLUMN %s REAL DEFAULT NULL" % _kk)
         hs = {r[1] for r in c.execute("PRAGMA table_info(tooling_settings)")}
         for k in DEF:
             if k not in hs:
@@ -248,11 +251,20 @@ class ToolingCalcDialog(tk.Toplevel):
 
     def own_rates(self, r):
         n = 0
-        for rk, _sk, _u in RATE_OF.values():
+        keys = [rk for rk, _sk, _u in RATE_OF.values()] + ["k_cost", "k_sale"]
+        for rk in keys:
             v = r.get(rk)
             if v is not None and str(v).strip() != "":
                 n += 1
         return n
+
+    def coef(self, r, key):
+        """Коэффициент позиции: свой, если задан, иначе из «Настроек»."""
+        kk = "k_cost" if key == "coef_cost" else "k_sale"
+        v = r.get(kk)
+        if v is None or str(v).strip() == "":
+            return self.s[key]
+        return num(v, self.s[key])
 
     def calc(self, r):
         s = self.s
@@ -265,8 +277,8 @@ class ToolingCalcDialog(tk.Toplevel):
              "as_cost": num(r["as_h"]) * self.rate(r, "as_h"),
              "sc_cost": num(r["sc_days"]) * self.rate(r, "sc_days")}
         d["total"] = sum(d.values()) + num(r["paint"])
-        d["total_coef"] = d["total"] * s["coef_cost"]
-        d["sale"] = d["total_coef"] * s["coef_sale"]
+        d["total_coef"] = d["total"] * self.coef(r, "coef_cost")
+        d["sale"] = d["total_coef"] * self.coef(r, "coef_sale")
         d["sale_vat"] = d["sale"] * (1 + s["vat"] / 100.0)
         return d
 
@@ -578,7 +590,7 @@ class ToolingCalcDialog(tk.Toplevel):
         r = self._get(rid)
         win = tk.Toplevel(self)
         win.title("Позиция №%s — все поля" % r["number"])
-        win.geometry("1010x830")
+        win.geometry("1010x910")
         win.transient(self)
         f = ttk.Frame(win, padding=12)
         f.pack(fill="both", expand=True)
@@ -689,12 +701,47 @@ class ToolingCalcDialog(tk.Toplevel):
         t_note = tk.Text(f, height=3, width=44)
         t_note.insert("1.0", r["note"] or "")
         t_note.grid(row=base + 1, column=1, columnspan=3, sticky="ew", pady=2)
+        kents, kmarks = {}, {}
+        for j, (kk, klab, kdef) in enumerate((("k_cost", "Коэфф. себестоимости", "coef_cost"),
+                                              ("k_sale", "Коэфф. продажи", "coef_sale"))):
+            rr = base + 2 + j
+            own = r.get(kk)
+            shown = num(own) if own is not None and str(own).strip() != "" else self.s[kdef]
+            ttk.Label(f, text=klab + ":").grid(row=rr, column=0, sticky="w", pady=2)
+            kf = ttk.Frame(f)
+            kf.grid(row=rr, column=1, columnspan=3, sticky="w")
+            ke = ttk.Entry(kf, width=10)
+            ke.insert(0, qty(shown))
+            ke.pack(side=tk.LEFT)
+            km = ttk.Label(kf, text="", width=14)
+            km.pack(side=tk.LEFT, padx=(8, 0))
+
+            def kmark(w=ke, m=km, sk=kdef):
+                v = w.get().strip()
+                if v == "" or num(v) == self.s[sk]:
+                    m.config(text="из настроек", foreground="#666666")
+                else:
+                    m.config(text="свой коэфф.", foreground="#198754")
+
+            def kreset(w=ke, sk=kdef, m=kmark):
+                w.delete(0, tk.END)
+                w.insert(0, qty(self.s[sk]))
+                m()
+                preview()
+
+            ttk.Button(kf, text="↺", width=2, command=kreset).pack(side=tk.LEFT, padx=(6, 0))
+            ke.bind("<KeyRelease>", lambda ev, m=kmark: (m(), preview()))
+            ke.bind("<FocusOut>", lambda ev, m=kmark: (m(), preview()))
+            kents[kk] = ke
+            kmarks[kk] = kmark
+            kmark()
+
         prev = ttk.Label(f, text="", foreground="#0a58ca", justify="left")
-        prev.grid(row=base + 2, column=0, columnspan=4, sticky="w", pady=8)
+        prev.grid(row=base + 4, column=0, columnspan=4, sticky="w", pady=8)
         ttk.Label(f, foreground="#666666", justify="left",
-                  text="Своя цена сохраняется только для этой позиции и в «Настройки» не попадает. "
-                       "↺ — вернуть цену из «Настроек».").grid(
-            row=base + 3, column=0, columnspan=4, sticky="w")
+                  text="Свои цены и коэффициенты сохраняются только для этой позиции и в «Настройки» не попадают. "
+                       "↺ — вернуть значение из «Настроек».").grid(
+            row=base + 5, column=0, columnspan=4, sticky="w")
         f.grid_columnconfigure(3, weight=1)
 
         def collect_rates():
@@ -703,6 +750,10 @@ class ToolingCalcDialog(tk.Toplevel):
                 rk, sk, _u = RATE_OF[k]
                 v = w.get().strip()
                 out[rk] = None if (v == "" or num(v) == self.s[sk]) else num(v)
+            for kk, w in kents.items():
+                sk = "coef_cost" if kk == "k_cost" else "coef_sale"
+                v = w.get().strip()
+                out[kk] = None if (v == "" or num(v) == self.s[sk]) else num(v)
             return out
 
         def preview(ev=None):
@@ -725,6 +776,12 @@ class ToolingCalcDialog(tk.Toplevel):
                 w.insert(0, qty(self.s[sk]))
                 if k in rmarks:
                     rmarks[k]()
+            for kk, w in kents.items():
+                sk = "coef_cost" if kk == "k_cost" else "coef_sale"
+                w.delete(0, tk.END)
+                w.insert(0, qty(self.s[sk]))
+                if kk in kmarks:
+                    kmarks[kk]()
             preview()
 
         def save():
@@ -750,7 +807,7 @@ class ToolingCalcDialog(tk.Toplevel):
         b = ttk.Frame(win, padding=(12, 0, 12, 12))
         b.pack(fill="x")
         ttk.Button(b, text="Сохранить", command=save).pack(side=tk.LEFT, padx=4)
-        ttk.Button(b, text="Все цены из настроек", command=reset_all).pack(side=tk.LEFT, padx=4)
+        ttk.Button(b, text="Всё из настроек", command=reset_all).pack(side=tk.LEFT, padx=4)
         ttk.Button(b, text="Отмена", command=win.destroy).pack(side=tk.LEFT, padx=4)
         win.bind("<Escape>", lambda e: win.destroy())
         win.grab_set()
@@ -817,8 +874,11 @@ class ToolingCalcDialog(tk.Toplevel):
                 ws.cell(r, cc, "=%s%d*%s" % (get_column_letter(cq), r, _ref))
             ws.cell(r, 22, num(it["paint"]))
             ws.cell(r, 23, "=SUM(G{0},I{0},K{0},M{0},O{0},Q{0},S{0},U{0},V{0})".format(r))
-            ws.cell(r, 24, "=W%d*Настройки!$B$9" % r)
-            ws.cell(r, 25, "=X%d*Настройки!$B$10" % r)
+            _kc, _ks = it.get("k_cost"), it.get("k_sale")
+            _rc = "Настройки!$B$9" if (_kc is None or str(_kc).strip() == "") else repr(num(_kc))
+            _rs = "Настройки!$B$10" if (_ks is None or str(_ks).strip() == "") else repr(num(_ks))
+            ws.cell(r, 24, "=W%d*%s" % (r, _rc))
+            ws.cell(r, 25, "=X%d*%s" % (r, _rs))
             fr = r - 1
             fs.cell(fr, 1, cn)
             fs.cell(fr, 2, mn)
