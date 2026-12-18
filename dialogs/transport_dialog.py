@@ -1661,26 +1661,22 @@ class TransportDialog(tk.Toplevel):
         ttk.Label(frm, text="Наименование:").grid(row=0, column=0, sticky="w", pady=2)
         e["name"] = ttk.Entry(frm, width=64)
         e["name"].grid(row=0, column=1, columnspan=5, sticky="ew", pady=2)
-        for i, (k, lab) in enumerate((("weight", "ВЕС кг"), ("length", "ДЛИННА м"),
-                                      ("width", "ШИРИНА м"), ("height", "ВЫСОТА м"))):
-            ttk.Label(frm, text=lab + ":").grid(row=1, column=i * 2 if i < 2 else (i - 2) * 2,
-                                                sticky="w" if i < 2 else "w")
-        ttk.Label(frm, text="ВЕС кг:").grid(row=1, column=0, sticky="w", pady=2)
-        e["weight"] = ttk.Entry(frm, width=10); e["weight"].grid(row=1, column=1, sticky="w")
-        ttk.Label(frm, text="ДЛИННА м:").grid(row=1, column=2, sticky="e", padx=(10, 4))
-        e["length"] = ttk.Entry(frm, width=10); e["length"].grid(row=1, column=3, sticky="w")
-        ttk.Label(frm, text="ШИРИНА м:").grid(row=1, column=4, sticky="e", padx=(10, 4))
-        e["width"] = ttk.Entry(frm, width=10); e["width"].grid(row=1, column=5, sticky="w")
-        ttk.Label(frm, text="ВЫСОТА м:").grid(row=2, column=0, sticky="w", pady=2)
-        e["height"] = ttk.Entry(frm, width=10); e["height"].grid(row=2, column=1, sticky="w")
+        ttk.Label(frm, text="ДЛИННА м:").grid(row=1, column=0, sticky="w", pady=2)
+        e["length"] = ttk.Entry(frm, width=10); e["length"].grid(row=1, column=1, sticky="w")
+        ttk.Label(frm, text="ШИРИНА м:").grid(row=1, column=2, sticky="e", padx=(10, 4))
+        e["width"] = ttk.Entry(frm, width=10); e["width"].grid(row=1, column=3, sticky="w")
+        ttk.Label(frm, text="ВЫСОТА м:").grid(row=1, column=4, sticky="e", padx=(10, 4))
+        e["height"] = ttk.Entry(frm, width=10); e["height"].grid(row=1, column=5, sticky="w")
+        ttk.Label(frm, text="ВЕС кг:").grid(row=2, column=0, sticky="w", pady=2)
+        e["weight"] = ttk.Entry(frm, width=10); e["weight"].grid(row=2, column=1, sticky="w")
         ttk.Label(frm, text="Примечание:").grid(row=2, column=2, sticky="e", padx=(10, 4))
         e["note"] = ttk.Entry(frm, width=44); e["note"].grid(row=2, column=3, columnspan=3, sticky="ew")
         vol_lbl = ttk.Label(frm, text="", foreground="#666666")
         vol_lbl.grid(row=3, column=0, columnspan=4, sticky="w", pady=(4, 0))
         ttk.Button(frm, text="Сохранить место", command=lambda: save_form()).grid(
             row=3, column=4, columnspan=2, sticky="e", pady=(4, 0))
-        frm.grid_columnconfigure(1, weight=1)
-        frm.grid_columnconfigure(5, weight=1)
+        for _c in range(6):
+            frm.grid_columnconfigure(_c, weight=1)
 
         state = {"sel": None, "ed": None}
 
