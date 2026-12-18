@@ -101,14 +101,25 @@ tk.Toplevel.grab_set = _safe_toplevel_grab_set
 
 class ProjectManagerApp:
     def open_zrs(self):
-        """ЗРС — заявки на расходование средств."""
+        """ЗРС"""
         try:
-            from dialogs.zrs_dialog import ZrsDialog
+            from dialogs.zrs_dialog import ZrsDialog as D
         except ImportError as e:
             messagebox.showerror("ЗРС", "Модуль недоступен: " + str(e))
             return
-        ZrsDialog(self.root, self.db_manager,
-                  getattr(self, "current_project", "") or "", self)
+        proj = getattr(self, "current_project", "") or ""
+        for a in ((self.root, self.db_manager, proj, self),
+                  (self.root, self.db_manager, proj),
+                  (self.root, self.db_manager, self),
+                  (self.root, self.db_manager)):
+            try:
+                D(*a)
+                return
+            except TypeError:
+                continue
+            except Exception as e:
+                messagebox.showerror("ЗРС", str(e))
+                return
     def _ensure_module_buttons(self):
         """Пересоздаёт кнопки модулей, если панель была перестроена."""
         try:
@@ -554,29 +565,29 @@ class ProjectManagerApp:
         frame_project.pack(fill="x", padx=10, pady=5)
         nav = ttk.Frame(frame_project)
         nav.grid(row=0, column=0, columnspan=6, sticky="w", pady=5)
-        ttk.Button(nav, text="◀ Пред", command=self.prev_project).pack(side=tk.LEFT, padx=2)
-        ttk.Button(nav, text="След ▶", command=self.next_project).pack(side=tk.LEFT, padx=2)
-        ttk.Button(nav, text="Добавить", command=self.add_project).pack(side=tk.LEFT, padx=10)
-        ttk.Button(nav, text="Переименовать", command=self.rename_project).pack(side=tk.LEFT, padx=2)
-        ttk.Button(nav, text="Клонировать", command=self.clone_project_dialog).pack(side=tk.LEFT, padx=2)
-        ttk.Button(nav, text="Сменить папку", command=self.change_project_dir).pack(side=tk.LEFT, padx=2)
-        ttk.Button(nav, text="Удалить", command=self.delete_project).pack(side=tk.LEFT, padx=2)
+        ttk.Button(nav, text="◀ Пред", command=self.prev_project).pack(side=tk.LEFT, padx=1)
+        ttk.Button(nav, text="След ▶", command=self.next_project).pack(side=tk.LEFT, padx=1)
+        ttk.Button(nav, text="Добавить", command=self.add_project).pack(side=tk.LEFT, padx=1)
+        ttk.Button(nav, text="Переименовать", command=self.rename_project).pack(side=tk.LEFT, padx=1)
+        ttk.Button(nav, text="Клонировать", command=self.clone_project_dialog).pack(side=tk.LEFT, padx=1)
+        ttk.Button(nav, text="Сменить папку", command=self.change_project_dir).pack(side=tk.LEFT, padx=1)
+        ttk.Button(nav, text="Удалить", command=self.delete_project).pack(side=tk.LEFT, padx=1)
         ttk.Button(nav, text="Резервная копия БД",
                    command=lambda: self.make_backup(silent=False)).pack(side=tk.LEFT, padx=10)
-        ttk.Button(nav, text="СКЛАД", command=self.open_warehouse).pack(side=tk.LEFT, padx=5)
+        ttk.Button(nav, text="СКЛАД", command=self.open_warehouse).pack(side=tk.LEFT, padx=1)
         # === Кнопка ЗАКАЗЫ перенесена сюда из вкладки «Закупки» ===
         ttk.Button(nav, text="ЗАКАЗЫ", style='Orders.TButton',
                    command=self.show_orders).pack(side=tk.LEFT, padx=10)
-        ttk.Button(_row2, text="ЗРС", style='Orders.TButton',
-                   command=self.open_zrs).pack(side=tk.LEFT, padx=3)
-        _row2 = ttk.Frame(nav)
-        _row2.pack(fill='x', padx=2, pady=(6, 2))
-        ttk.Button(_row2, text="ОТВЕЗ в АМИС", style='Orders.TButton',
-                   command=self.open_amis).pack(side=tk.LEFT, padx=3, pady=2)
-        ttk.Button(_row2, text="ЗАКАЗ ТРАНСПОРТА", style='Orders.TButton',
-                   command=self.open_transport).pack(side=tk.LEFT, padx=3, pady=2)
-        ttk.Button(_row2, text="Расчёт оснастки", style='Orders.TButton',
-                   command=self.open_tooling_calc).pack(side=tk.LEFT, padx=3, pady=2)
+        ttk.Button(nav, text="ЗРС", style='Orders.TButton',
+                   command=self.open_zrs).pack(side=tk.LEFT, padx=1)
+        ttk.Button(nav, text="АМИС", style='Orders.TButton',
+                   command=self.open_amis).pack(side=tk.LEFT, padx=1)
+        ttk.Button(nav, text="ОТВЕЗ в АМИС", style='Orders.TButton',
+                   command=self.open_amis).pack(side=tk.LEFT, padx=10)
+        ttk.Button(nav, text="ЗАКАЗ ТРАНСПОРТА", style='Orders.TButton',
+                   command=self.open_transport).pack(side=tk.LEFT, padx=10)
+        ttk.Button(nav, text="Расчёт оснастки", style='Orders.TButton',
+                   command=self.open_tooling_calc).pack(side=tk.LEFT, padx=10)
 
         ttk.Label(frame_project, text="Проект:").grid(row=1, column=0, sticky="w", pady=5)
         self.combo_projects = ttk.Combobox(frame_project, state="readonly", width=40)
