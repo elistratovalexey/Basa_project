@@ -540,7 +540,7 @@ class ProjectManagerApp:
                    command=self.open_terminal_log).pack(side=tk.RIGHT, padx=5)
         ttk.Button(frame_top, text="📋 Журнал (окно)",
                    command=self.toggle_log_window).pack(side=tk.RIGHT, padx=5)
-        ttk.Button(frame_top, text="🔍 Поиск (Ctrl+K)",
+        ttk.Button(frame_top, text="🔍 Поиск (F3)",
                    command=self.open_global_search).pack(side=tk.RIGHT, padx=5)
         self.lbl_sync = ttk.Label(frame_top, text="☁ —", foreground="gray")
         self.lbl_sync.pack(side=tk.RIGHT, padx=6)
@@ -674,10 +674,12 @@ class ProjectManagerApp:
         return None
 
     def _bind_search_hotkey(self):
-        """Ctrl+K в любой раскладке и внутри любых окон."""
-        seqs = ("<Control-k>", "<Control-K>")
+        """Поиск: F3 (основная), Ctrl+K, Ctrl+Shift+F, Ctrl+F3, Alt+K."""
+        seqs = ("<F3>", "<Control-F3>", "<Control-k>", "<Control-K>",
+                "<Control-Shift-F>", "<Control-Shift-f>", "<Alt-k>", "<Alt-K>")
         classes = ("TEntry", "Entry", "Text", "TCombobox", "Treeview", "Toplevel",
-                   "Tk", "TButton", "Button", "TNotebook", "TFrame", "Frame")
+                   "Tk", "TButton", "Button", "TNotebook", "TFrame", "Frame",
+                   "TLabel", "Label", "Listbox", "TScrollbar")
         for seq in seqs:
             try:
                 self.root.bind_all(seq, self.open_global_search)

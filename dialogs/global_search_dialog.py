@@ -13,7 +13,7 @@ class GlobalSearchDialog(tk.Toplevel):
         self._by_iid = {}
         self._job = None
 
-        self.title("Сквозной поиск — Ctrl+K")
+        self.title("Сквозной поиск — F3 (или Ctrl+K)")
         self.geometry("1250x680")
         try:
             from dialogs.window_geometry import restore_geometry, track_geometry
@@ -33,7 +33,7 @@ class GlobalSearchDialog(tk.Toplevel):
 
         hint = ttk.Label(self, padding=(10, 0), foreground="gray",
                          text="Артикул, наименование, инвойс, поставщик, проект, номер поставки, ИНН, телефон… "
-                              "Enter — открыть первый результат, двойной клик — перейти к записи, Esc — закрыть.")
+                              "F3 — открыть поиск · Enter — первый результат · двойной клик — перейти к записи · Esc — закрыть.")
         hint.pack(fill="x")
         self.lbl_counts = ttk.Label(self, padding=(10, 4), foreground="#0066cc", text="")
         self.lbl_counts.pack(fill="x")
