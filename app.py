@@ -665,14 +665,17 @@ class ProjectManagerApp:
 
     # ================= Поиск =================
     def _on_control_keypress(self, event):
+        """Ctrl+K в любой раскладке: латиница, кириллица, keycode."""
         ch = (getattr(event, "char", "") or "").lower()
-        if ch in ("k", "л") or getattr(event, "keycode", None) in (45, 75, 40):
+        ks = (getattr(event, "keysym", "") or "").lower()
+        kc = getattr(event, "keycode", None)
+        if ch in ("k", "л") or ks in ("k", "cyrillic_el") or kc in (45, 75, 40):
             return self.open_global_search()
         return None
 
     def _bind_search_hotkey(self):
         """Ctrl+K в любой раскладке и внутри любых окон."""
-        seqs = ("<Control-k>", "<Control-K>", "<Control-л>", "<Control-Л>")
+        seqs = ("<Control-k>", "<Control-K>")
         classes = ("TEntry", "Entry", "Text", "TCombobox", "Treeview", "Toplevel",
                    "Tk", "TButton", "Button", "TNotebook", "TFrame", "Frame")
         for seq in seqs:
