@@ -23,7 +23,15 @@ jobs:
 
       - name: Системные пакеты
         run: |
-          sudo apt-get update -qq
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list /etc/apt/sources.list.d/microsoft-prod.sources 2>/dev/null || true
+          sudo apt-get update -qq -o Acquire::Retries=3 || {
+            echo "::warning::apt update: отключаю проблемные сторонние репозитории"
+            sudo mkdir -p /etc/apt/disabled-repos
+            for f in /etc/apt/sources.list.d/*microsoft* /etc/apt/sources.list.d/*azure*; do
+              [ -e "$f" ] && sudo mv "$f" /etc/apt/disabled-repos/ || true
+            done
+            sudo apt-get update -qq -o Acquire::Retries=3 || true
+          }
           sudo apt-get install -y python3-tk tesseract-ocr tesseract-ocr-rus dpkg-dev xvfb
 
       - name: Зависимости
