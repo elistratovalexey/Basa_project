@@ -3311,159 +3311,192 @@ class DatabaseManager:
 
     # === Сквозной поиск (Ctrl+K) ===
     def search_everything(self, query, limit_per_kind=60):
-        """Ищет подстроку сразу во всех сущностях.
-        Возвращает список словарей: kind, project, ref, title, subtitle, extra, payload."""
+        """Сквозной поиск. Устойчив к отсутствующим таблицам и колонкам."""
         q = (query or "").strip().lower()
         if len(q) < 2:
             return []
-        res = []
+        c = self.conn
+        try:
+            tables = {r[0] for r in c.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'")}
+        except Exception:
+            return []
+        _cache = {}
+
+        def cols(t):
+            if t not in _cache:
+                _cache[t] = ({r[1] for r in c.execute("PRAGMA table_info(%s)" % t)}
+                             if t in tables else set())
+            return _cache[t]
+
+        def sel(t, want):
+            have = cols(t)
+            use = [w for w in want if w in have]
+            if not use:
+                return []
+            try:
+                return [dict(r) for r in c.execute(
+                    "SELECT %s FROM %s" % (",".join(use), t))]
+            except Exception:
+                return []
+
+        def g(r, k, d=""):
+            v = r.get(k)
+            return d if v is None else v
 
         def hit(*vals):
             return any(q in str(v).lower() for v in vals if v not in (None, ""))
 
-        c = self.conn.cursor()
+        proj = {r["id"]: r.get("name", "") for r in sel("projects", ["id", "name"])}
+        res = []
 
-        # --- Проекты ---
-        for p in c.execute("""SELECT id, name, path, contract_date, delivery_address
-                              FROM projects""").fetchall():
-            if hit(p["name"], p["path"], p["delivery_address"]):
-                res.append({"kind": "Проект", "project": p["name"], "ref": p["id"],
-                            "title": p["name"], "subtitle": p["contract_date"] or "",
-                            "extra": p["path"] or "",
-                            "payload": {"type": "project", "project": p["name"]}})
+        def add(kind, project, ref, title, subtitle, extra, payload):
+            res.append({"kind": kind, "project": project or "", "ref": ref,
+                        "title": title or "", "subtitle": subtitle or "",
+                        "extra": extra or "", "payload": payload})
 
-        # --- Закупки ---
-        for r in c.execute("""SELECT p.id, p.number, p.article, p.name, p.name_eng, p.manufacturer,
-                                     p.subproject, p.kd, p.note, p.order_date, pr.name AS proj
-                              FROM purchases p LEFT JOIN projects pr ON pr.id = p.project_id""").fetchall():
-            if hit(r["article"], r["name"], r["name_eng"], r["manufacturer"],
-                   r["subproject"], r["kd"], r["note"]):
-                res.append({"kind": "Закупка", "project": r["proj"] or "", "ref": r["number"],
-                            "title": f'{r["article"] or ""} — {r["name"] or ""}'.strip(" —"),
-                            "subtitle": r["manufacturer"] or "",
-                            "extra": f'подпроект: {r["subproject"] or "—"}; КД: {r["kd"] or "—"}',
-                            "payload": {"type": "purchase", "project": r["proj"] or "",
-                                        "number": r["number"]}})
+        for p in sel("projects", ["id", "name", "path", "contract_date", "delivery_address"]):
+            if hit(g(p, "name"), g(p, "path"), g(p, "delivery_address")):
+                add("Проект", g(p, "name"), g(p, "id"), g(p, "name"),
+                    g(p, "contract_date"), g(p, "path"),
+                    {"type": "project", "project": g(p, "name")})
 
-        # --- Заказы (шапки) ---
-        for b in c.execute("""SELECT order_batch_id, MAX(order_date) od, MAX(project_name) proj,
-                                     MAX(manufacturer) man, MAX(supplier) sup,
-                                     MAX(invoice_number) inv, MAX(delivery_number) dn,
-                                     MAX(payment_date) pd, MAX(price_request) pr,
-                                     MAX(price_request_num) prn, MAX(status) st
-                              FROM orders GROUP BY order_batch_id""").fetchall():
-            if hit(b["inv"], b["sup"], b["dn"], b["proj"], b["man"], b["od"], b["st"]):
-                label = f'Z{b["prn"]}' if (b["pr"] and b["prn"]) else str(b["order_batch_id"])
-                res.append({"kind": "Заказ", "project": b["proj"] or "", "ref": label,
-                            "title": f'Инвойс {b["inv"] or "—"} · {b["sup"] or "—"}',
-                            "subtitle": b["man"] or "",
-                            "extra": f'статус: {b["st"] or "—"}; поставка: {b["dn"] or "—"}; '
-                                     f'оплата: {b["pd"] or "—"}',
-                            "payload": {"type": "order", "batch_id": b["order_batch_id"],
-                                        "project": b["proj"] or ""}})
+        for r in sel("purchases", ["id", "number", "article", "name", "name_eng",
+                                   "manufacturer", "subproject", "kd", "note", "project_id"]):
+            if hit(g(r, "article"), g(r, "name"), g(r, "name_eng"), g(r, "manufacturer"),
+                   g(r, "subproject"), g(r, "kd"), g(r, "note")):
+                pn = proj.get(r.get("project_id"), "")
+                add("Закупка", pn, g(r, "number"),
+                    ("%s — %s" % (g(r, "article"), g(r, "name"))).strip(" —"),
+                    g(r, "manufacturer"),
+                    "подпроект: %s; КД: %s" % (g(r, "subproject", "—"), g(r, "kd", "—")),
+                    {"type": "purchase", "project": pn, "number": g(r, "number")})
 
-        # --- Позиции заказов (ДОБАВЛЕН поиск по статусу артикула) ---
-        for it in c.execute("""SELECT id, order_batch_id, article, name, name_eng, manufacturer,
-                                      project_name, quantity, price, currency, item_status
-                               FROM orders""").fetchall():
-            if hit(it["article"], it["name"], it["name_eng"], it["manufacturer"], it["item_status"]):
-                res.append({"kind": "Позиция заказа", "project": it["project_name"] or "",
-                            "ref": it["order_batch_id"],
-                            "title": f'{it["article"] or ""} — {it["name"] or ""}'.strip(" —"),
-                            "subtitle": it["manufacturer"] or "",
-                            "extra": f'кол-во {it["quantity"] or 0}; цена {it["price"] or "—"} '
-                                     f'{it["currency"] or ""}; статус: {it["item_status"] or "—"}',
-                            "payload": {"type": "order", "batch_id": it["order_batch_id"],
-                                        "project": it["project_name"] or ""}})
+        orders = sel("orders", ["id", "order_batch_id", "article", "name", "name_eng",
+                                "manufacturer", "project_name", "quantity", "price",
+                                "currency", "item_status", "supplier", "invoice_number",
+                                "delivery_number", "order_date", "payment_date", "status"])
+        batches = {}
+        for it in orders:
+            b = batches.setdefault(it.get("order_batch_id"), {})
+            for k, v in it.items():
+                if v not in (None, "") and not b.get(k):
+                    b[k] = v
+        for bid, b in batches.items():
+            if hit(g(b, "invoice_number"), g(b, "supplier"), g(b, "delivery_number"),
+                   g(b, "project_name"), g(b, "manufacturer"), g(b, "order_date"), g(b, "status")):
+                add("Заказ", g(b, "project_name"), bid,
+                    "Инвойс %s · %s" % (g(b, "invoice_number", "—"), g(b, "supplier", "—")),
+                    g(b, "manufacturer"),
+                    "статус: %s; поставка: %s; оплата: %s" % (
+                        g(b, "status", "—"), g(b, "delivery_number", "—"),
+                        g(b, "payment_date", "—")),
+                    {"type": "order", "batch_id": bid, "project": g(b, "project_name")})
+        for it in orders:
+            if hit(g(it, "article"), g(it, "name"), g(it, "name_eng"),
+                   g(it, "manufacturer"), g(it, "item_status")):
+                add("Позиция заказа", g(it, "project_name"), g(it, "order_batch_id"),
+                    ("%s — %s" % (g(it, "article"), g(it, "name"))).strip(" —"),
+                    g(it, "manufacturer"),
+                    "кол-во %s; цена %s %s; статус: %s" % (
+                        g(it, "quantity", 0), g(it, "price", "—"),
+                        g(it, "currency"), g(it, "item_status", "—")),
+                    {"type": "order", "batch_id": g(it, "order_batch_id"),
+                     "project": g(it, "project_name")})
 
-        # --- Счета (спецификации закупок) ---
-        for s in c.execute("""SELECT s.id, s.supplier, s.name, s.total, s.currency, s.payment_date,
-                                     s.note, s.delivery_address, pr.name AS proj
-                              FROM purchase_specifications s
-                              LEFT JOIN projects pr ON pr.id = s.project_id""").fetchall():
-            if hit(s["supplier"], s["name"], s["note"], s["delivery_address"]):
-                res.append({"kind": "Счёт", "project": s["proj"] or "", "ref": s["id"],
-                            "title": f'{s["supplier"] or "—"} · {s["name"] or ""}',
-                            "subtitle": f'{s["total"] or 0} {s["currency"] or ""}',
-                            "extra": f'оплата: {s["payment_date"] or "—"}',
-                            "payload": {"type": "spec", "spec_id": s["id"],
-                                        "project": s["proj"] or ""}})
+        specs = sel("purchase_specifications", ["id", "supplier", "name", "total", "currency",
+                                                "payment_date", "note", "delivery_address",
+                                                "project_id"])
+        smap = {r["id"]: r for r in specs}
+        for sp in specs:
+            if hit(g(sp, "supplier"), g(sp, "name"), g(sp, "note"), g(sp, "delivery_address")):
+                pn = proj.get(sp.get("project_id"), "")
+                add("Счёт", pn, g(sp, "id"),
+                    "%s · %s" % (g(sp, "supplier", "—"), g(sp, "name")),
+                    "%s %s" % (g(sp, "total", 0), g(sp, "currency")),
+                    "оплата: %s" % g(sp, "payment_date", "—"),
+                    {"type": "spec", "spec_id": g(sp, "id"), "project": pn})
 
-        # --- Позиции счетов ---
-        for i in c.execute("""SELECT i.id, i.spec_id, i.name, i.quantity, i.price, i.total,
-                                     s.supplier, s.currency, pr.name AS proj
-                              FROM purchase_spec_items i
-                              JOIN purchase_specifications s ON s.id = i.spec_id
-                              LEFT JOIN projects pr ON pr.id = s.project_id""").fetchall():
-            if hit(i["name"], i["supplier"]):
-                res.append({"kind": "Позиция счёта", "project": i["proj"] or "", "ref": i["spec_id"],
-                            "title": i["name"] or "",
-                            "subtitle": f'{i["quantity"] or 0} × {i["price"] or 0} {i["currency"] or ""}',
-                            "extra": i["supplier"] or "",
-                            "payload": {"type": "spec", "spec_id": i["spec_id"],
-                                        "project": i["proj"] or ""}})
+        for i in sel("purchase_spec_items", ["id", "spec_id", "name", "quantity", "price", "total"]):
+            sp = smap.get(i.get("spec_id"), {})
+            if hit(g(i, "name"), g(sp, "supplier")):
+                pn = proj.get(sp.get("project_id"), "")
+                add("Позиция счёта", pn, g(i, "spec_id"), g(i, "name"),
+                    "%s × %s %s" % (g(i, "quantity", 0), g(i, "price", 0), g(sp, "currency")),
+                    g(sp, "supplier"),
+                    {"type": "spec", "spec_id": g(i, "spec_id"), "project": pn})
 
-        # --- Платежи поставщикам ---
-        for pay in c.execute("""SELECT pp.id, pp.spec_id, pp.number, pp.date, pp.amount, pp.currency,
-                                       pp.invoice_number, pp.supplier_name, pp.payment_purpose,
-                                       pr.name AS proj
-                                FROM purchase_payments pp
-                                JOIN purchase_specifications s ON s.id = pp.spec_id
-                                LEFT JOIN projects pr ON pr.id = s.project_id""").fetchall():
-            if hit(pay["invoice_number"], pay["supplier_name"], pay["payment_purpose"]):
-                res.append({"kind": "Платёж", "project": pay["proj"] or "",
-                            "ref": pay["number"],
-                            "title": f'{pay["supplier_name"] or "—"} · счёт {pay["invoice_number"] or "—"}',
-                            "subtitle": f'{pay["amount"] or 0} {pay["currency"] or ""}',
-                            "extra": pay["date"] or "",
-                            "payload": {"type": "payments", "spec_id": pay["spec_id"],
-                                        "project": pay["proj"] or ""}})
+        for pay in sel("purchase_payments", ["id", "spec_id", "number", "date", "amount",
+                                             "currency", "invoice_number", "supplier_name",
+                                             "payment_purpose"]):
+            if hit(g(pay, "invoice_number"), g(pay, "supplier_name"), g(pay, "payment_purpose")):
+                sp = smap.get(pay.get("spec_id"), {})
+                pn = proj.get(sp.get("project_id"), "")
+                add("Платёж", pn, g(pay, "number"),
+                    "%s · счёт %s" % (g(pay, "supplier_name", "—"), g(pay, "invoice_number", "—")),
+                    "%s %s" % (g(pay, "amount", 0), g(pay, "currency")), g(pay, "date"),
+                    {"type": "payments", "spec_id": g(pay, "spec_id"), "project": pn})
 
-        # --- Номенклатура ---
-        for n in c.execute("""SELECT id, manufacturer, article, name_rus, name_eng
-                              FROM nomenclature""").fetchall():
-            if hit(n["article"], n["name_rus"], n["name_eng"], n["manufacturer"]):
-                res.append({"kind": "Номенклатура", "project": "", "ref": n["id"],
-                            "title": f'{n["article"] or ""} — {n["name_rus"] or n["name_eng"] or ""}'.strip(" —"),
-                            "subtitle": n["manufacturer"] or "", "extra": n["name_eng"] or "",
-                            "payload": {"type": "nomenclature", "article": n["article"] or "",
-                                        "name": n["name_rus"] or "", "name_eng": n["name_eng"] or "",
-                                        "manufacturer": n["manufacturer"] or ""}})
+        for n in sel("nomenclature", ["id", "manufacturer", "article", "name_rus", "name_eng"]):
+            if hit(g(n, "article"), g(n, "name_rus"), g(n, "name_eng"), g(n, "manufacturer")):
+                add("Номенклатура", "", g(n, "id"),
+                    ("%s — %s" % (g(n, "article"), g(n, "name_rus") or g(n, "name_eng"))).strip(" —"),
+                    g(n, "manufacturer"), g(n, "name_eng"),
+                    {"type": "nomenclature", "article": g(n, "article"),
+                     "name": g(n, "name_rus"), "name_eng": g(n, "name_eng"),
+                     "manufacturer": g(n, "manufacturer")})
 
-        # --- Поставщики ---
-        for s in c.execute("""SELECT id, name, contact, phone, email, address, note
-                              FROM suppliers""").fetchall():
-            if hit(s["name"], s["contact"], s["phone"], s["email"], s["address"], s["note"]):
-                res.append({"kind": "Поставщик", "project": "", "ref": s["id"],
-                            "title": s["name"] or "", "subtitle": s["contact"] or "",
-                            "extra": f'{s["phone"] or ""} {s["email"] or ""}'.strip(),
-                            "payload": {"type": "supplier", "supplier_id": s["id"]}})
+        for sp in sel("suppliers", ["id", "name", "contact", "phone", "email", "address", "note"]):
+            if hit(g(sp, "name"), g(sp, "contact"), g(sp, "phone"), g(sp, "email"),
+                   g(sp, "address"), g(sp, "note")):
+                add("Поставщик", "", g(sp, "id"), g(sp, "name"), g(sp, "contact"),
+                    ("%s %s" % (g(sp, "phone"), g(sp, "email"))).strip(),
+                    {"type": "supplier", "supplier_id": g(sp, "id")})
 
-        # --- Спецификации (план продажи) ---
-        for sp in c.execute("""SELECT s.id, s.number, s.name, s.quantity, s.price, s.currency, pr.name AS proj
-                               FROM specifications s LEFT JOIN projects pr ON pr.id = s.project_id""").fetchall():
-            if hit(sp["name"]):
-                res.append({"kind": "Спецификация", "project": sp["proj"] or "", "ref": sp["number"],
-                            "title": sp["name"] or "",
-                            "subtitle": f'{sp["quantity"] or ""} × {sp["price"] or ""} {sp["currency"] or ""}',
-                            "extra": "", "payload": {"type": "project", "project": sp["proj"] or ""}})
+        for sp in sel("specifications", ["id", "number", "name", "quantity", "price",
+                                         "currency", "project_id"]):
+            if hit(g(sp, "name")):
+                pn = proj.get(sp.get("project_id"), "")
+                add("Спецификация", pn, g(sp, "number"), g(sp, "name"),
+                    "%s × %s %s" % (g(sp, "quantity"), g(sp, "price"), g(sp, "currency")), "",
+                    {"type": "project", "project": pn})
 
-        # --- План-Факт (ДОБАВЛЕНО: работы проекта тоже ищутся) ---
-        for pf in c.execute("""SELECT f.id, f.number, f.name, f.work_type, f.status, f.note, pr.name AS proj
-                               FROM plan_fact f LEFT JOIN projects pr ON pr.id = f.project_id""").fetchall():
-            if hit(pf["name"], pf["work_type"], pf["status"], pf["note"]):
-                res.append({"kind": "План-Факт", "project": pf["proj"] or "", "ref": pf["number"],
-                            "title": pf["name"] or "",
-                            "subtitle": pf["work_type"] or "",
-                            "extra": f'статус: {pf["status"] or "—"}',
-                            "payload": {"type": "project", "project": pf["proj"] or ""}})
+        for pf in sel("plan_fact", ["id", "number", "name", "work_type", "status",
+                                    "note", "project_id"]):
+            if hit(g(pf, "name"), g(pf, "work_type"), g(pf, "status"), g(pf, "note")):
+                pn = proj.get(pf.get("project_id"), "")
+                add("План-Факт", pn, g(pf, "number"), g(pf, "name"), g(pf, "work_type"),
+                    "статус: %s" % g(pf, "status", "—"),
+                    {"type": "project", "project": pn})
 
-        # ограничение по каждому типу
-        out, counts = [], {}
-        order = ["Проект", "Закупка", "Заказ", "Позиция заказа", "Счёт",
-                 "Позиция счёта", "Платёж", "Номенклатура", "Поставщик",
-                 "Спецификация", "План-Факт"]
+        for t in sel("transport_orders", ["id", "project_name", "from_org", "to_org", "driver",
+                                          "car_number", "note", "payer", "from_addr", "to_addr"]):
+            if hit(g(t, "from_org"), g(t, "to_org"), g(t, "driver"), g(t, "car_number"),
+                   g(t, "note"), g(t, "payer"), g(t, "from_addr"), g(t, "to_addr")):
+                add("Транспорт", g(t, "project_name"), g(t, "id"),
+                    "%s → %s" % (g(t, "from_org", "—"), g(t, "to_org", "—")),
+                    g(t, "driver"), g(t, "car_number"),
+                    {"type": "project", "project": g(t, "project_name")})
+
+        for t in sel("tooling_items", ["id", "number", "name", "project_name", "note"]):
+            if hit(g(t, "name"), g(t, "note")):
+                add("Оснастка", g(t, "project_name"), g(t, "number"), g(t, "name"),
+                    g(t, "note"), "",
+                    {"type": "project", "project": g(t, "project_name")})
+
+        for z in sel("zrs_requests", ["id", "num", "project_name", "counterparty",
+                                      "payment_name", "situation", "details", "decision"]):
+            if hit(g(z, "counterparty"), g(z, "payment_name"), g(z, "situation"),
+                   g(z, "details"), g(z, "decision")):
+                add("ЗРС", g(z, "project_name"), g(z, "num"), g(z, "payment_name"),
+                    g(z, "counterparty"), "",
+                    {"type": "project", "project": g(z, "project_name")})
+
+        order = ["Проект", "Закупка", "Заказ", "Позиция заказа", "Счёт", "Позиция счёта",
+                 "Платёж", "Номенклатура", "Поставщик", "Спецификация", "План-Факт",
+                 "Транспорт", "Оснастка", "ЗРС"]
         res.sort(key=lambda r: order.index(r["kind"]) if r["kind"] in order else 99)
+        out, counts = [], {}
         for r in res:
             k = r["kind"]
             counts[k] = counts.get(k, 0) + 1

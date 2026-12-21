@@ -291,16 +291,7 @@ class ProjectManagerApp:
             self.combo_projects.set(self.combo_projects["values"][0])
             self.on_project_select()
 
-        # Ctrl+K: только латинские keysym, русская раскладка — по keycode
-        for seq in ("<Control-k>", "<Control-K>"):
-            try:
-                self.root.bind_all(seq, self.open_global_search)
-            except tk.TclError:
-                pass
-        try:
-            self.root.bind_all("<Control-KeyPress>", self._on_control_keypress)
-        except tk.TclError:
-            pass
+        self._bind_search_hotkey()
 
         try:
             from reminders import start_reminders
@@ -679,6 +670,26 @@ class ProjectManagerApp:
             return self.open_global_search()
         return None
 
+    def _bind_search_hotkey(self):
+        """Ctrl+K в любой раскладке и внутри любых окон."""
+        seqs = ("<Control-k>", "<Control-K>", "<Control-л>", "<Control-Л>")
+        classes = ("TEntry", "Entry", "Text", "TCombobox", "Treeview", "Toplevel",
+                   "Tk", "TButton", "Button", "TNotebook", "TFrame", "Frame")
+        for seq in seqs:
+            try:
+                self.root.bind_all(seq, self.open_global_search)
+            except tk.TclError:
+                pass
+            for cls in classes:
+                try:
+                    self.root.bind_class(cls, seq, self.open_global_search)
+                except tk.TclError:
+                    pass
+        try:
+            self.root.bind_all("<Control-KeyPress>", self._on_control_keypress)
+        except tk.TclError:
+            pass
+
     def open_global_search(self, event=None):
         dlg = getattr(self, "_search_dialog", None)
         if dlg is not None:
@@ -691,10 +702,17 @@ class ProjectManagerApp:
                 pass
         try:
             from dialogs.global_search_dialog import GlobalSearchDialog
-        except ImportError as e:
-            messagebox.showinfo("Поиск", f"Модуль сквозного поиска не установлен:\n{e}")
-            return "break"
-        self._search_dialog = GlobalSearchDialog(self.root, self.db_manager, app=self)
+            self._search_dialog = GlobalSearchDialog(self.root, self.db_manager, app=self)
+        except Exception as e:
+            import traceback as _tb
+            txt = _tb.format_exc()
+            try:
+                self.logger.error("Поиск Ctrl+K:\n" + txt)
+            except Exception:
+                print(txt)
+            messagebox.showerror("Поиск (Ctrl+K)",
+                                 "Не удалось открыть окно поиска:\n\n%s: %s\n\n"
+                                 "Подробности в журнале." % (type(e).__name__, e))
         return "break"
         # ================= Почта: фоновые таймеры =================
     def _start_mail_timers(self):
