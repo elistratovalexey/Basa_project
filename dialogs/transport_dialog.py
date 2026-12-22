@@ -248,21 +248,41 @@ def sorted_rows(conn, table, key, where="", args=()):
 
 
 def names(conn, table):
-    return [r["name"] for r in sorted_rows(conn, table, "name")]
+    key = _key_field(conn, table)
+    return [r[key] for r in sorted_rows(conn, table, key) if r.get(key)]
+
+
+def _key_field(conn, table):
+    """Ключевое поле справочника: name, number или title."""
+    try:
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(%s)" % table)}
+    except Exception:
+        return "name"
+    for k in ("name", "number", "title"):
+        if k in cols:
+            return k
+    return "name"
 
 
 def add_simple(conn, table, name, extra=None):
+    """Добавляет запись в любой справочник, учитывая его схему."""
     name = (name or "").strip()
     if not name:
         return None
-    keys = ["name"] + list((extra or {}).keys())
-    vals = [name] + list((extra or {}).values())
+    key = _key_field(conn, table)
+    try:
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(%s)" % table)}
+    except Exception:
+        cols = set()
+    extra = {k: v for k, v in (extra or {}).items() if k in cols and k != key}
+    keys = [key] + list(extra.keys())
+    vals = [name] + list(extra.values())
     cur = conn.execute("INSERT OR IGNORE INTO %s (%s) VALUES (%s)" % (
         table, ",".join(keys), ",".join("?" for _ in keys)), vals)
     conn.commit()
     if cur.lastrowid:
         return cur.lastrowid
-    r = conn.execute("SELECT id FROM %s WHERE name=?" % table, (name,)).fetchone()
+    r = conn.execute("SELECT id FROM %s WHERE %s=?" % (table, key), (name,)).fetchone()
     return r["id"] if r else None
 
 
