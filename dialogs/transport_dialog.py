@@ -158,6 +158,8 @@ OCOLS = [("id", "Код", 50), ("order_date", "Дата заказа", 86), ("pa
          ("to_contact", "КУДА Контакт", 152), ("to_phone", "КУДА Телефон", 134),
          ("driver", "Водитель", 182), ("driver_phone", "Телефон водителя", 134),
          ("driver_passport", "Паспортные данные водителя", 245), ("driver_license", "ВУ", 168),
+         ("driver_citizenship", "Гражданство", 130),
+         ("driver_birthplace", "Место рождения", 220),
          ("car_model", "Модель авто", 118), ("car_number", "Номер авто", 138),
          ("project_name", "ПРОЕКТ", 158), ("note", "Комментарии", 245),
          ("driver_note", "Комментарии для водителя", 265)]
@@ -233,6 +235,19 @@ def ensure(conn):
     if n:
         conn.commit()
     sync_totals(conn)
+    for _t, _cols in (("transport_orders", ("driver_citizenship", "driver_birthplace")),
+                      ("transport_drivers", ("citizenship", "birthplace"))):
+        try:
+            _have = {r[1] for r in conn.execute("PRAGMA table_info(%s)" % _t)}
+            for _c in _cols:
+                if _c not in _have:
+                    conn.execute("ALTER TABLE %s ADD COLUMN %s TEXT DEFAULT ''" % (_t, _c))
+        except Exception:
+            pass
+    try:
+        conn.commit()
+    except Exception:
+        pass
     return n
 
 
@@ -948,24 +963,48 @@ def find_file(name):
 
 
 def remember(conn, r):
-    d = (r.get("driver") or "").strip()
+    """Водители и машины запоминаются автоматически, включая гражданство и место рождения."""
+    try:
+        cols = {x[1] for x in conn.execute("PRAGMA table_info(transport_drivers)")}
+    except Exception:
+        cols = set()
+    pairs = (("phone", "driver_phone"), ("passport", "driver_passport"),
+             ("license", "driver_license"), ("car_model", "car_model"),
+             ("car_number", "car_number"), ("citizenship", "driver_citizenship"),
+             ("birthplace", "driver_birthplace"))
+    d = str(r.get("driver") or "").strip()
     if d:
+        vals = {k: str(r.get(src) or "") for k, src in pairs if k in cols}
         ex = conn.execute("SELECT id FROM transport_drivers WHERE name=?", (d,)).fetchone()
-        vals = (r.get("driver_phone", ""), r.get("driver_passport", ""),
-                r.get("driver_license", ""), r.get("car_model", ""), r.get("car_number", ""))
         if ex:
-            conn.execute("UPDATE transport_drivers SET phone=?,passport=?,license=?,car_model=?,car_number=? WHERE id=?",
-                         vals + (ex["id"],))
+            cur = conn.execute("SELECT * FROM transport_drivers WHERE id=?", (ex[0],)).fetchone()
+            upd = {}
+            for k, v in vals.items():
+                if not v:
+                    continue
+                try:
+                    old = cur[k]
+                except Exception:
+                    old = ""
+                if not str(old or "").strip():
+                    upd[k] = v
+            if upd:
+                conn.execute("UPDATE transport_drivers SET %s WHERE id=?" %
+                             ",".join(k + "=?" for k in upd), list(upd.values()) + [ex[0]])
         else:
-            conn.execute("INSERT INTO transport_drivers (name,phone,passport,license,car_model,car_number) VALUES (?,?,?,?,?,?)",
-                         (d,) + vals)
-    cn = (r.get("car_number") or "").strip()
+            keys = ["name"] + list(vals)
+            conn.execute("INSERT OR IGNORE INTO transport_drivers (%s) VALUES (%s)" %
+                         (",".join(keys), ",".join("?" for _ in keys)), [d] + list(vals.values()))
+    cn = str(r.get("car_number") or "").strip()
     if cn:
         ex = conn.execute("SELECT id FROM transport_cars WHERE number=?", (cn,)).fetchone()
         if ex:
-            conn.execute("UPDATE transport_cars SET model=? WHERE id=?", (r.get("car_model", ""), ex["id"]))
+            if str(r.get("car_model") or "").strip():
+                conn.execute("UPDATE transport_cars SET model=? WHERE id=?",
+                             (r.get("car_model"), ex[0]))
         else:
-            conn.execute("INSERT INTO transport_cars (number,model) VALUES (?,?)", (cn, r.get("car_model", "")))
+            conn.execute("INSERT OR IGNORE INTO transport_cars (number,model) VALUES (?,?)",
+                         (cn, r.get("car_model") or ""))
     conn.commit()
 
 
@@ -1539,7 +1578,9 @@ class TransportDialog(tk.Toplevel):
                     if d:
                         for f, s in (("driver_phone", "phone"), ("driver_passport", "passport"),
                                      ("driver_license", "license"), ("car_model", "car_model"),
-                                     ("car_number", "car_number")):
+                                     ("car_number", "car_number"),
+                                     ("driver_citizenship", "citizenship"),
+                                     ("driver_birthplace", "birthplace")):
                             self.upd(table, rid, f, d[s] or "")
 
             if key != "project_name":
@@ -1957,7 +1998,7 @@ class TransportDialog(tk.Toplevel):
         self._items_tab(nb, win, calc_lbl, ents)
         block("ОТКУДА", ["from_org", "from_addr", "from_contact", "from_phone"])
         block("КУДА", ["to_org", "to_addr", "to_contact", "to_phone"])
-        block("Водитель и авто", ["driver", "driver_phone", "driver_passport", "driver_license",
+        block("Водитель и авто", ["driver", "driver_phone", "driver_citizenship", "driver_birthplace", "driver_passport", "driver_license",
                                  "car_model", "car_number"])
         block("Примечания", ["note", "driver_note"])
 
@@ -2150,3 +2191,164 @@ class TransportDialog(tk.Toplevel):
             wb.save(p); messagebox.showinfo("Экспорт", "Сохранено:\n" + p, parent=self)
         except Exception as e:
             messagebox.showerror("Экспорт", str(e), parent=self)
+
+    def driver_cargo_excel(self):
+        """Excel: автомобиль, водитель и грузовые места выбранной заявки."""
+        if self._oid is None:
+            messagebox.showwarning("Внимание", "Выберите заявку в таблице", parent=self)
+            return
+        try:
+            import openpyxl
+            from openpyxl.styles import Font, Alignment, PatternFill, Border, Side
+        except ImportError:
+            messagebox.showerror("Экспорт", "Нужен openpyxl: pip install openpyxl", parent=self)
+            return
+        folder = filedialog.askdirectory(parent=self, title="Папка для файла «Водитель и груз»")
+        if not folder:
+            return
+        o = self.get(self._oid)
+        if not o:
+            return
+        try:
+            items = self.items_of(self._oid)
+        except Exception:
+            items = [dict(r) for r in self.conn.execute(
+                "SELECT * FROM transport_items WHERE order_id=? ORDER BY id", (self._oid,))]
+        try:
+            sync_totals(self.conn, self._oid)
+            o = self.get(self._oid)
+        except Exception:
+            pass
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws.title = "Водитель и груз"
+        bold = Font(bold=True)
+        big = Font(bold=True, size=13)
+        yellow = PatternFill("solid", fgColor="FFF2CC")
+        thin = Side(style="thin", color="808080")
+        box = Border(left=thin, right=thin, top=thin, bottom=thin)
+        wrap = Alignment(wrap_text=True, vertical="top")
+        row = 1
+        ws.cell(row, 1, "ВОДИТЕЛЬ И ГРУЗ — заявка №%s" % o["id"]).font = big
+        ws.merge_cells(start_row=row, start_column=1, end_row=row, end_column=8)
+        row += 2
+
+        def block(title, pairs):
+            nonlocal row
+            ws.cell(row, 1, title).font = bold
+            ws.cell(row, 1).fill = yellow
+            ws.merge_cells(start_row=row, start_column=1, end_row=row, end_column=8)
+            row += 1
+            for lab, val in pairs:
+                ws.cell(row, 1, lab).font = bold
+                c = ws.cell(row, 2, val if val not in (None, "") else "—")
+                c.alignment = wrap
+                ws.merge_cells(start_row=row, start_column=2, end_row=row, end_column=8)
+                row += 1
+            row += 1
+
+        block("Заявка", [
+            ("Дата заказа", pdate(o.get("order_date"))),
+            ("Дата отправки", pdate(o.get("ship_date"))),
+            ("Время подачи", ptime(o.get("ship_time"))),
+            ("Плательщик", o.get("payer")),
+            ("Тип отправки", o.get("send_type")),
+            ("Доставка", o.get("delivery")),
+            ("Упаковка", o.get("packing")),
+            ("Тип машины", o.get("truck_type")),
+            ("Кол-во мест", fmt(o.get("places"))),
+            ("Общий вес, кг", fmt(o.get("weight"))),
+            ("Проект", o.get("project_name")),
+        ])
+        block("Водитель", [
+            ("ФИО", o.get("driver")),
+            ("Телефон", o.get("driver_phone")),
+            ("Гражданство", o.get("driver_citizenship")),
+            ("Место рождения", o.get("driver_birthplace")),
+            ("Паспортные данные", o.get("driver_passport")),
+            ("ВУ", o.get("driver_license")),
+        ])
+        block("Автомобиль", [
+            ("Модель", o.get("car_model")),
+            ("Номер", o.get("car_number")),
+        ])
+        for title, side in (("ОТКУДА", "from"), ("КУДА", "to")):
+            org = o.get(side + "_org") or ""
+            try:
+                inn = org_field(self.conn, org, "inn")
+            except Exception:
+                inn = ""
+            block(title, [
+                ("Организация", org),
+                ("ИНН", inn),
+                ("Адрес", o.get(side + "_addr")),
+                ("Контакт", o.get(side + "_contact")),
+                ("Телефон", o.get(side + "_phone")),
+            ])
+
+        ws.cell(row, 1, "ГРУЗОВЫЕ МЕСТА").font = bold
+        ws.cell(row, 1).fill = yellow
+        ws.merge_cells(start_row=row, start_column=1, end_row=row, end_column=8)
+        row += 1
+        head = ["№", "Наименование", "ВЕС кг", "ДЛИННА м", "ШИРИНА м",
+                "ВЫСОТА м", "ОБЪЁМ м³", "Примечание"]
+        for i, h in enumerate(head, start=1):
+            c = ws.cell(row, i, h)
+            c.font = bold
+            c.fill = yellow
+            c.border = box
+            c.alignment = Alignment(horizontal="center", wrap_text=True)
+        row += 1
+        tw = tl = mxw = mxh = tv = 0.0
+        for n, it in enumerate(items, start=1):
+            l, w, h = num(it.get("length")), num(it.get("width")), num(it.get("height"))
+            v = l * w * h
+            vals = [n, it.get("name") or "", num(it.get("weight")), l, w, h,
+                    round(v, 5), it.get("note") or ""]
+            for i, val in enumerate(vals, start=1):
+                c = ws.cell(row, i, val)
+                c.border = box
+                if i in (3, 4, 5, 6, 7):
+                    c.number_format = "0.####"
+                if i in (2, 8):
+                    c.alignment = wrap
+            tw += num(it.get("weight")); tl += l; tv += v
+            mxw = max(mxw, w); mxh = max(mxh, h)
+            row += 1
+        ws.cell(row, 2, "ИТОГО").font = bold
+        for i, val in ((3, tw), (4, tl), (5, mxw), (6, mxh), (7, round(tv, 5))):
+            c = ws.cell(row, i, val)
+            c.font = bold
+            c.number_format = "0.####"
+        ws.cell(row, 8, "мест: %d" % len(items)).font = bold
+        for c in ws[row]:
+            c.fill = yellow
+        row += 2
+        for lab, key in (("Комментарии", "note"), ("Комментарии для водителя", "driver_note")):
+            if o.get(key):
+                ws.cell(row, 1, lab).font = bold
+                row += 1
+                c = ws.cell(row, 1, o.get(key))
+                c.alignment = wrap
+                ws.merge_cells(start_row=row, start_column=1, end_row=row, end_column=8)
+                ws.row_dimensions[row].height = 45
+                row += 2
+        for col, w in (("A", 26), ("B", 42), ("C", 12), ("D", 12),
+                       ("E", 12), ("F", 12), ("G", 13), ("H", 40)):
+            ws.column_dimensions[col].width = w
+        ws.freeze_panes = "A2"
+        tag = pdate(o.get("ship_date")) or pdate(o.get("order_date")) or TODAY()
+        name = re.sub(r'[<>:"/\\|?*]', "-", "Водитель и груз_%s_%s.xlsx" % (o["id"], tag))
+        path = os.path.join(folder, name)
+        try:
+            wb.save(path)
+        except Exception as e:
+            messagebox.showerror("Экспорт", str(e), parent=self)
+            return
+        if messagebox.askyesno("Файл сохранён",
+                               path + "\n\nМест: %d · вес %s кг" % (len(items), fmt(tw)) +
+                               "\n\nОткрыть файл?", parent=self):
+            try:
+                os.startfile(path)
+            except Exception:
+                pass
