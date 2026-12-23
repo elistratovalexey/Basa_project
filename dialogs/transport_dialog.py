@@ -1121,7 +1121,7 @@ class TransportDialog(tk.Toplevel):
                          ("license", "ВУ", 160), ("car_model", "Модель", 120), ("car_number", "Номер", 130)])),
                      ("Машины", lambda: self.dir("transport_cars", "Машины",
                         [("number", "Номер", 210), ("model", "Модель", 210), ("note", "Примечание", 260)])),
-                     ("Импорт Excel", self.do_import), ("Экспорт", self.export)):
+                     ("Импорт Excel", self.do_import), ("Водитель и груз", self.driver_cargo_excel), ("Экспорт", self.export)):
             ttk.Button(bar, text=t, command=c).pack(side=tk.LEFT, padx=2)
         self.v_proj = tk.BooleanVar(value=False)
         ttk.Checkbutton(bar, text="Только текущий проект", variable=self.v_proj,
@@ -2026,6 +2026,7 @@ class TransportDialog(tk.Toplevel):
         b = ttk.Frame(win, padding=(10, 0, 10, 10)); b.pack(fill="x")
         ttk.Button(b, text="Сохранить", command=save).pack(side=tk.LEFT, padx=4)
         ttk.Button(b, text="Заявка в Word", command=lambda: (save(), self.make_request())).pack(side=tk.LEFT, padx=4)
+        ttk.Button(b, text="Водитель и груз", command=lambda: (save(), self.driver_cargo_excel())).pack(side=tk.LEFT, padx=4)
         ttk.Button(b, text="Отмена", command=win.destroy).pack(side=tk.LEFT, padx=4)
         try:
             from dialogs.places_order import install as _po_win
