@@ -279,6 +279,7 @@ class PaymentScheduleDialog(tk.Toplevel):
         except Exception:
             pass
         subject = "; ".join(names) if names else (sp.get("name") or "товары по счёту")
+        pay_title = str(sp.get("name") or "").strip() or subject
         if len(subject) > 300:
             subject = subject[:297] + "..."
         if not term:
@@ -323,7 +324,7 @@ class PaymentScheduleDialog(tk.Toplevel):
             VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                   (num, datetime.now().strftime("%d-%m-%y"), project, "Елистратов А.И",
                    "руководителя проектов\nруководителю отдела Кудрявицкому А.Е.",
-                   "Елистратов", sp.get("supplier") or "", subject[:120], amount,
+                   "Елистратов", sp.get("supplier") or "", pay_title[:120], amount,
                    zpdate(pay_date), "Счёт #%s, платёж №%s" % (self.spec_id, number),
                    situation, details, "Предлагаю оплатить", "На согласовании", "",
                    datetime.now().strftime("%d.%m.%Y %H:%M:%S")))

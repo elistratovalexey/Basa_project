@@ -269,6 +269,7 @@ class ZrsDialog(tk.Toplevel):
         ensure(self.conn)
         self._ed = None
         self._id = None
+        self._sort_key, self._sort_desc = self._ui_get()
         st = ttk.Style(self)
         st.configure("Zrs.Treeview", rowheight=27)
         st.configure("Zrs.Treeview.Heading", padding=(6, 10, 6, 10), font=("Arial", 9, "bold"))
@@ -291,7 +292,7 @@ class ZrsDialog(tk.Toplevel):
         self.tree = ttk.Treeview(top, columns=[c[0] for c in COLS], show="headings",
                                  height=16, style="Zrs.Treeview")
         for k, t, w in COLS:
-            self.tree.heading(k, text=t)
+            self.tree.heading(k, text=t, command=lambda kk=k: self.sort_by(kk))
             self.tree.column(k, width=w, anchor="e" if k in NUMF else "w")
         vs = ttk.Scrollbar(top, orient=tk.VERTICAL, command=self.tree.yview)
         hs = ttk.Scrollbar(top, orient=tk.HORIZONTAL, command=self.tree.xview)
@@ -325,7 +326,8 @@ class ZrsDialog(tk.Toplevel):
     def reload(self):
         self.kill()
         for i in self.tree.get_children(): self.tree.delete(i)
-        rs = self.data()
+        rs = self._sorted(self.data())
+        self._heads()
         total = 0.0
         for r in rs:
             vals = []
@@ -577,3 +579,59 @@ class ZrsDialog(tk.Toplevel):
             except Exception:
                 pass
         messagebox.showinfo("Экспорт", "Сохранено файлов: %d" % n + NL + d, parent=self)
+
+    # ---------- сортировка с сохранением ----------
+    def _ui_get(self):
+        c = self.conn
+        c.execute("""CREATE TABLE IF NOT EXISTS zrs_ui (
+            id INTEGER PRIMARY KEY, sort_key TEXT DEFAULT 'num', sort_desc INTEGER DEFAULT 0)""")
+        c.execute("INSERT OR IGNORE INTO zrs_ui (id) VALUES (1)")
+        c.commit()
+        r = c.execute("SELECT sort_key, sort_desc FROM zrs_ui WHERE id=1").fetchone()
+        key = (r[0] if r else "num") or "num"
+        if key not in [k for k, _, _ in COLS]:
+            key = "num"
+        return key, int((r[1] if r else 0) or 0)
+
+    def _ui_set(self, key, desc):
+        try:
+            self.conn.execute("UPDATE zrs_ui SET sort_key=?, sort_desc=? WHERE id=1",
+                              (key, 1 if desc else 0))
+            self.conn.commit()
+        except Exception:
+            pass
+
+    def sort_by(self, key):
+        if getattr(self, "_sort_key", None) == key:
+            self._sort_desc = not self._sort_desc
+        else:
+            self._sort_key, self._sort_desc = key, False
+        self._ui_set(self._sort_key, self._sort_desc)
+        self.reload()
+
+    def _heads(self):
+        for k, t, _w in COLS:
+            mark = (" ▼" if self._sort_desc else " ▲") if k == self._sort_key else ""
+            try:
+                self.tree.heading(k, text=t + mark, command=lambda kk=k: self.sort_by(kk))
+            except Exception:
+                pass
+
+    def _sorted(self, rs):
+        k = getattr(self, "_sort_key", "num")
+        desc = getattr(self, "_sort_desc", False)
+
+        def keyf(r):
+            v = r.get(k)
+            if k in NUMF or k == "num":
+                return (0, num(v), "")
+            if k in DATEF or k == "pay_date":
+                try:
+                    return (0, datetime.strptime(pdate(v), DFMT).toordinal(), "")
+                except Exception:
+                    return (1, 0, "")
+            return (0, 0, str(v or "").lower())
+        try:
+            return sorted(rs, key=keyf, reverse=desc)
+        except Exception:
+            return rs
