@@ -15,6 +15,40 @@ except ImportError:
     from managers_dialog import (ensure_managers, managers,
                                  ManagersDialog, ask_new_manager)
 
+DFMT = "%d-%m-%y"
+
+
+def TODAY():
+    from datetime import date as _d
+    return _d.today().strftime(DFMT)
+
+
+def pdate(v):
+    from datetime import datetime as _dt, date as _d
+    if v is None or v == "":
+        return ""
+    if isinstance(v, (_dt, _d)):
+        return v.strftime(DFMT)
+    t = str(v).strip()
+    for f in (DFMT, "%d.%m.%Y", "%d.%m.%y", "%Y-%m-%d", "%Y-%m-%d %H:%M:%S", "%d/%m/%Y"):
+        try:
+            return _dt.strptime(t, f).strftime(DFMT)
+        except ValueError:
+            pass
+    return t
+
+
+def dkey(v):
+    from datetime import datetime as _dt, date as _d
+    try:
+        return _dt.strptime(pdate(v), DFMT).date()
+    except Exception:
+        return _d.min
+
+
+DECISIONS = ["Делаем", "Не делаем", "На рассмотрении", "Согласовано", "Отложено"]
+
+
 DEF = {"rate_day": 7500.0, "rate_clamp": 10000.0, "rate_pneum": 105000.0,
        "rate_motor": 250000.0, "rate_kg": 300.0, "rate_hour_mach": 5000.0,
        "rate_hour_ass": 5000.0, "rate_scan": 7500.0,
@@ -38,7 +72,8 @@ NUM_FIELDS = [("c_days", "Конструктор, дней"), ("cl_qty", "При
               ("as_h", "Сборка, часов"), ("sc_days", "3D сканирование, дней"),
               ("paint", "Покраска, ₽")]
 
-COLS = [("customer", "Заказчик", 210), ("manager", "Менеджер", 190),
+COLS = [("item_date", "Дата", 86), ("decision", "Решение", 150),
+        ("customer", "Заказчик", 210), ("manager", "Менеджер", 190),
         ("num", "№", 45), ("name", "Наименование", 200), ("make", "Изготовл.", 80),
         ("c_days", "Констр.\nДней", 72), ("c_cost", "Констр.\nСтоимость", 108),
         ("cl_qty", "Прижимы\nкол-во", 72), ("cl_cost", "Прижимы\nСтоимость", 108),
@@ -51,18 +86,19 @@ COLS = [("customer", "Заказчик", 210), ("manager", "Менеджер", 1
         ("paint", "Покраска", 104), ("total", "Итого с/с", 118),
         ("total_coef", "Итого с/с\nс коэфф", 118), ("sale", "Продажа\nбез НДС", 124)]
 
-EDITABLE = {"customer", "manager", "name", "make", "paint", "num"} | {k for k, _ in NUM_FIELDS}
+EDITABLE = {"customer", "manager", "name", "make", "paint", "num", "decision", "item_date"} | {k for k, _ in NUM_FIELDS}
 
-FCOLS = [("customer", "Заказчик", 205), ("manager", "Менеджер", 180),
+FCOLS = [("item_date", "Дата", 86), ("decision", "Решение", 150),
+         ("customer", "Заказчик", 205), ("manager", "Менеджер", 180),
          ("num", "№", 45), ("name", "Наименование", 205),
          ("sale", "Цена без НДС", 132), ("sale_vat", "Цена с НДС", 132),
          ("term_qty", "Срок\nкол-во", 72), ("term_unit", "Срок\nединицы", 92),
          ("note", "Примечание", 265)]
-FEDIT = {"customer", "manager", "term_qty", "term_unit", "note", "name"}
+FEDIT = {"customer", "manager", "term_qty", "term_unit", "note", "name", "decision", "item_date"}
 UNITS = ["недели", "дни", "рабочие дни", "месяцы"]
 MONEY_KEYS = {"paint", "total", "total_coef", "sale"}
-TEXT_KEYS = {"customer", "manager", "num", "make"}
-LEFT_KEYS = {"customer", "manager", "name", "make", "note", "term_unit"}
+TEXT_KEYS = {"customer", "manager", "num", "make", "decision", "item_date"}
+LEFT_KEYS = {"customer", "manager", "name", "make", "note", "term_unit", "decision", "item_date"}
 
 # персональная ставка записи: (поле в tooling_items, ключ в настройках, единица)
 RATE_OF = {
@@ -94,6 +130,101 @@ def qty(v):
 
 
 class ToolingCalcDialog(tk.Toplevel):
+    def _ui_get(self):
+        c = self.db.conn
+        try:
+            r = c.execute("SELECT sort_key, sort_desc FROM tooling_ui WHERE id=1").fetchone()
+            key = (r[0] if r else "num") or "num"
+            if key not in [k for k, _, _ in COLS]:
+                key = "num"
+            return key, int((r[1] if r else 0) or 0)
+        except Exception:
+            return "num", 0
+
+    def _ui_set(self, key, desc):
+        try:
+            self.db.conn.execute("UPDATE tooling_ui SET sort_key=?, sort_desc=? WHERE id=1",
+                                 (key, 1 if desc else 0))
+            self.db.conn.commit()
+        except Exception:
+            pass
+
+    def sort_by(self, key):
+        if getattr(self, "_sort_key", None) == key:
+            self._sort_desc = not self._sort_desc
+        else:
+            self._sort_key, self._sort_desc = key, False
+        self._ui_set(self._sort_key, self._sort_desc)
+        self.reload()
+
+    def _heads(self):
+        for k, t, _w in COLS:
+            mark = (" ▼" if self._sort_desc else " ▲") if k == self._sort_key else ""
+            try:
+                self.tree.heading(k, text=t + mark, command=lambda kk=k: self.sort_by(kk))
+            except Exception:
+                pass
+
+    def _sorted(self, data):
+        k = getattr(self, "_sort_key", "num")
+        desc = getattr(self, "_sort_desc", False)
+        cache = {r["id"]: self.calc(r) for r in data}
+
+        def keyf(r):
+            c = cache.get(r["id"], {})
+            if k == "customer":
+                return (0, 0, self.cust_name(r.get("customer_id")).lower())
+            if k == "manager":
+                return (0, 0, self.mgr_name(r.get("manager_id")).lower())
+            if k == "num":
+                return (0, num(r.get("number")), "")
+            if k == "item_date":
+                return (0, dkey(r.get("item_date")).toordinal(), "")
+            if k in c:
+                return (0, num(c[k]), "")
+            if k in ("name", "make", "decision"):
+                return (0, 0, str(r.get(k) or "").lower())
+            return (0, num(r.get(k)), "")
+        try:
+            return sorted(data, key=keyf, reverse=desc)
+        except Exception:
+            return data
+
+    def decisions_db(self):
+        DirDialog(self, self.db.conn, "tooling_decisions", "База решений",
+                  [("name", "Решение", 420), ("note", "Примечание", 320)], on_changed=self.reload)
+
+    def _decision_names(self):
+        try:
+            return [r[0] for r in self.db.conn.execute(
+                "SELECT name FROM tooling_decisions ORDER BY name")]
+        except Exception:
+            return list(DECISIONS)
+
+    def _add_decision(self, win, cb):
+        w = tk.Toplevel(win)
+        w.title("Новое решение")
+        w.geometry("460x170")
+        w.transient(win)
+        ttk.Label(w, text="Решение:").pack(padx=10, anchor="w", pady=(10, 2))
+        e = ttk.Entry(w, width=54)
+        e.pack(padx=10)
+        e.insert(0, cb.get())
+
+        def ok():
+            v = e.get().strip()
+            if not v:
+                return
+            self.db.conn.execute("INSERT OR IGNORE INTO tooling_decisions (name) VALUES (?)", (v,))
+            self.db.conn.commit()
+            cb["values"] = self._decision_names()
+            cb.set(v)
+            w.destroy()
+        ttk.Button(w, text="Сохранить", command=ok).pack(pady=10)
+        w.bind("<Return>", lambda ev: ok())
+        w.bind("<Escape>", lambda ev: w.destroy())
+        e.focus_set()
+        w.grab_set()
     def __init__(self, parent, db, project="", app=None):
         super().__init__(parent)
         self.db, self.project, self.app = db, project or "", app
@@ -102,6 +233,7 @@ class ToolingCalcDialog(tk.Toplevel):
         self.transient(parent)
         self._ensure()
         self.s = self.load_settings()
+        self._sort_key, self._sort_desc = self._ui_get()
         self._editor = None
         self.custs, self.cmap, self.mgrs, self.mmap = [], {}, [], {}
 
@@ -115,6 +247,7 @@ class ToolingCalcDialog(tk.Toplevel):
         for t, c in (("Настройки", self.settings),
                      ("База Заказчиков", self.customers_db),
                      ("База Менеджеров", self.managers_db),
+                     ("База Решений", self.decisions_db),
                      ("Добавить", self.add), ("Редактировать", self.edit),
                      ("Дублировать", self.dup), ("Удалить", self.delete),
                      ("Экспорт в Excel", self.export)):
@@ -131,7 +264,7 @@ class ToolingCalcDialog(tk.Toplevel):
         self.tree = ttk.Treeview(top, columns=[c[0] for c in COLS], show="headings",
                                  height=12, style="Tool.Treeview", selectmode="extended")
         for k, t, w in COLS:
-            self.tree.heading(k, text=t)
+            self.tree.heading(k, text=t, command=lambda kk=k: self.sort_by(kk))
             self.tree.column(k, width=w, anchor="w" if k in LEFT_KEYS else "e")
         vs = ttk.Scrollbar(top, orient=tk.VERTICAL, command=self.tree.yview)
         hs = ttk.Scrollbar(top, orient=tk.HORIZONTAL, command=self.tree.xview)
@@ -199,6 +332,18 @@ class ToolingCalcDialog(tk.Toplevel):
             note TEXT DEFAULT 'Доставка не включена в цену',
             project_name TEXT DEFAULT '', updated_at TEXT DEFAULT '',
             customer_id INTEGER DEFAULT 0, manager_id INTEGER DEFAULT 0)""")
+        c.execute("""CREATE TABLE IF NOT EXISTS tooling_decisions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT UNIQUE NOT NULL, note TEXT DEFAULT '')""")
+        c.execute("""CREATE TABLE IF NOT EXISTS tooling_ui (
+            id INTEGER PRIMARY KEY, sort_key TEXT DEFAULT 'num', sort_desc INTEGER DEFAULT 0)""")
+        c.execute("INSERT OR IGNORE INTO tooling_ui (id) VALUES (1)")
+        for _d in DECISIONS:
+            c.execute("INSERT OR IGNORE INTO tooling_decisions (name) VALUES (?)", (_d,))
+        _ih = {r[1] for r in c.execute("PRAGMA table_info(tooling_items)")}
+        for _c in ("item_date", "decision"):
+            if _c not in _ih:
+                c.execute("ALTER TABLE tooling_items ADD COLUMN %s TEXT DEFAULT ''" % _c)
+        c.commit()
         have = {r[1] for r in c.execute("PRAGMA table_info(tooling_items)")}
         for col in ("customer_id", "manager_id"):
             if col not in have:
@@ -328,7 +473,8 @@ class ToolingCalcDialog(tk.Toplevel):
             for i in t.get_children():
                 t.delete(i)
         sums = {}
-        data = self.rows()
+        data = self._sorted(self.rows())
+        self._heads()
         for r in data:
             c = self.calc(r)
             cn = self.cust_name(r.get("customer_id"))
@@ -340,7 +486,11 @@ class ToolingCalcDialog(tk.Toplevel):
                     vals.append(cn)
                 elif k == "manager":
                     vals.append(mn)
-                elif k in ("num", "name", "make"):
+                elif k == "num":
+                    vals.append(r.get("number", ""))
+                elif k == "item_date":
+                    vals.append(pdate(r.get("item_date")))
+                elif k in ("name", "make", "decision"):
                     vals.append(r.get(k, ""))
                 elif k == "paint":
                     vals.append(money(r["paint"]))
@@ -353,6 +503,7 @@ class ToolingCalcDialog(tk.Toplevel):
                     sums[k] = sums.get(k, 0) + num(r.get(k))
             self.tree.insert("", tk.END, iid=str(r["id"]), values=vals, tags=tags)
             self.ftree.insert("", tk.END, iid=str(r["id"]), tags=tags, values=(
+                pdate(r.get("item_date")), r.get("decision") or "",
                 cn, mn, r["number"], r["name"], money(c["sale"]), money(c["sale_vat"]),
                 qty(r["term_qty"]), r["term_unit"], r["note"]))
         tv = []
@@ -409,6 +560,8 @@ class ToolingCalcDialog(tk.Toplevel):
         return dict(r) if r else None
 
     def _upd(self, rid, field, value):
+        if field == "num":
+            field = "number"
         self.db.conn.execute("UPDATE tooling_items SET %s=?, updated_at=? WHERE id=?" % field,
                              (value, datetime.now().strftime("%d.%m.%Y %H:%M:%S"), rid))
         self.db.conn.commit()
@@ -444,6 +597,43 @@ class ToolingCalcDialog(tk.Toplevel):
         rid = int(row)
         rec = self._get(rid)
         if rec is None:
+            return
+
+        if key in ("decision", "item_date"):
+            fr = ttk.Frame(tree)
+            fr.place(x=x, y=y, width=max(w, 150), height=h)
+            if key == "decision":
+                cb = ttk.Combobox(fr, values=self._decision_names())
+                cb.set(rec.get("decision") or "")
+                cb.pack(side=tk.LEFT, fill="both", expand=True)
+
+                def dsave(ev=None):
+                    v = cb.get().strip()
+                    self._kill_editor()
+                    self._upd(rid, "decision", v)
+                ttk.Button(fr, text="+", width=2, command=lambda: self._add_decision(self, cb)).pack(side=tk.RIGHT)
+                cb.focus_set()
+                cb.bind("<Return>", dsave)
+                cb.bind("<<ComboboxSelected>>", dsave)
+                cb.bind("<Escape>", lambda ev: self._kill_editor())
+            else:
+                try:
+                    from dialogs.date_entry import DateEntry
+                    de = DateEntry(fr, width=10)
+                except Exception:
+                    de = ttk.Entry(fr)
+                de.delete(0, tk.END)
+                de.insert(0, pdate(rec.get("item_date")))
+                de.pack(side=tk.LEFT, fill="both", expand=True)
+
+                def dtsave(ev=None):
+                    v = pdate(de.get())
+                    self._kill_editor()
+                    self._upd(rid, "item_date", v)
+                de.focus_set()
+                de.bind("<Return>", dtsave)
+                de.bind("<Escape>", lambda ev: self._kill_editor())
+            self._editor = fr
             return
 
         if key in ("customer", "manager"):
@@ -502,8 +692,10 @@ class ToolingCalcDialog(tk.Toplevel):
 
             def commit(ev=None):
                 v = wdg.get().strip()
-                if key in ("name", "note"):
+                if key in ("name", "note", "make", "decision"):
                     val = v
+                elif key == "item_date":
+                    val = pdate(v)
                 elif key == "num":
                     val = int(num(v))
                 else:
@@ -600,14 +792,30 @@ class ToolingCalcDialog(tk.Toplevel):
         win.transient(self)
         f = ttk.Frame(win, padding=12)
         f.pack(fill="both", expand=True)
+        ttk.Label(f, text="Дата").grid(row=0, column=0, sticky="w")
+        try:
+            from dialogs.date_entry import DateEntry
+            e_date = DateEntry(f, width=14)
+        except Exception:
+            e_date = ttk.Entry(f, width=16)
+        e_date.delete(0, tk.END)
+        e_date.insert(0, pdate(r.get("item_date")) or TODAY())
+        e_date.grid(row=0, column=1, sticky="w", pady=2)
+        ttk.Label(f, text="Решение").grid(row=1, column=0, sticky="w")
+        df = ttk.Frame(f)
+        df.grid(row=1, column=1, columnspan=3, sticky="ew")
+        c_dec = ttk.Combobox(df, values=self._decision_names(), width=40)
+        c_dec.set(r.get("decision") or "")
+        c_dec.pack(side=tk.LEFT, fill="x", expand=True)
+        ttk.Button(df, text="+", width=2, command=lambda: self._add_decision(win, c_dec)).pack(side=tk.RIGHT)
 
-        ttk.Label(f, text="№").grid(row=0, column=0, sticky="w")
+        ttk.Label(f, text="№").grid(row=2, column=0, sticky="w")
         e_num = ttk.Entry(f, width=10)
         e_num.insert(0, str(r["number"]))
-        e_num.grid(row=0, column=1, sticky="w", pady=2)
-        ttk.Label(f, text="Заказчик").grid(row=0, column=2, sticky="e", padx=(10, 4))
+        e_num.grid(row=2, column=1, sticky="w", pady=2)
+        ttk.Label(f, text="Заказчик").grid(row=2, column=2, sticky="e", padx=(10, 4))
         cf = ttk.Frame(f)
-        cf.grid(row=0, column=3, sticky="ew")
+        cf.grid(row=2, column=3, sticky="ew")
         c_cust = ttk.Combobox(cf, values=[c["name"] for c in self.custs], state="readonly", width=26)
         c_cust.set(self.cust_name(r.get("customer_id")))
         c_cust.pack(side=tk.LEFT, fill="x", expand=True)
@@ -621,9 +829,9 @@ class ToolingCalcDialog(tk.Toplevel):
 
         ttk.Button(cf, text="+", width=2, command=plus_cust).pack(side=tk.RIGHT)
 
-        ttk.Label(f, text="Менеджер").grid(row=1, column=2, sticky="e", padx=(10, 4))
+        ttk.Label(f, text="Менеджер").grid(row=3, column=2, sticky="e", padx=(10, 4))
         mf = ttk.Frame(f)
-        mf.grid(row=1, column=3, sticky="ew")
+        mf.grid(row=3, column=3, sticky="ew")
         c_mgr = ttk.Combobox(mf, values=[m["name"] for m in self.mgrs], state="readonly", width=26)
         c_mgr.set(self.mgr_name(r.get("manager_id")))
         c_mgr.pack(side=tk.LEFT, fill="x", expand=True)
@@ -637,21 +845,21 @@ class ToolingCalcDialog(tk.Toplevel):
 
         ttk.Button(mf, text="+", width=2, command=plus_mgr).pack(side=tk.RIGHT)
 
-        ttk.Label(f, text="Наименование").grid(row=2, column=0, sticky="w")
+        ttk.Label(f, text="Наименование").grid(row=4, column=0, sticky="w")
         e_name = ttk.Entry(f, width=44)
         e_name.insert(0, r["name"] or "")
-        e_name.grid(row=2, column=1, columnspan=3, sticky="ew", pady=2)
-        ttk.Label(f, text="Изготовление").grid(row=3, column=0, sticky="w")
+        e_name.grid(row=4, column=1, columnspan=3, sticky="ew", pady=2)
+        ttk.Label(f, text="Изготовление").grid(row=5, column=0, sticky="w")
         c_make = ttk.Combobox(f, values=["да", "нет"], state="readonly", width=10)
         c_make.set(r["make"] or "да")
-        c_make.grid(row=3, column=1, sticky="w", pady=2)
-        ttk.Label(f, text="Проект").grid(row=3, column=2, sticky="e", padx=(10, 4))
+        c_make.grid(row=5, column=1, sticky="w", pady=2)
+        ttk.Label(f, text="Проект").grid(row=5, column=2, sticky="e", padx=(10, 4))
         e_proj = ttk.Entry(f, width=20)
         e_proj.insert(0, r["project_name"] or "")
-        e_proj.grid(row=3, column=3, sticky="ew")
+        e_proj.grid(row=5, column=3, sticky="ew")
 
         ents, rents, rmarks = {}, {}, {}
-        for i, (k, lab) in enumerate(NUM_FIELDS, start=4):
+        for i, (k, lab) in enumerate(NUM_FIELDS, start=6):
             ttk.Label(f, text=lab).grid(row=i, column=0, sticky="w", pady=2)
             e = ttk.Entry(f, width=16)
             e.insert(0, qty(r[k]))
@@ -694,7 +902,7 @@ class ToolingCalcDialog(tk.Toplevel):
             rmarks[k] = mark
             mark()
 
-        base = 4 + len(NUM_FIELDS)
+        base = 6 + len(NUM_FIELDS)
         ttk.Label(f, text="Срок: кол-во").grid(row=base, column=0, sticky="w", pady=2)
         e_tq = ttk.Entry(f, width=10)
         e_tq.insert(0, qty(r["term_qty"]))
@@ -798,6 +1006,8 @@ class ToolingCalcDialog(tk.Toplevel):
                     "term_qty": num(e_tq.get()), "term_unit": c_tu.get(),
                     "note": t_note.get("1.0", tk.END).strip(),
                     "updated_at": datetime.now().strftime("%d.%m.%Y %H:%M:%S")}
+            vals["item_date"] = pdate(e_date.get())
+            vals["decision"] = c_dec.get().strip()
             for k in ents:
                 vals[k] = num(ents[k].get())
             vals.update(collect_rates())
@@ -861,11 +1071,11 @@ class ToolingCalcDialog(tk.Toplevel):
         sh.column_dimensions["A"].width = 42
 
         ws = wb.create_sheet("Расчеты")
-        h1 = ["Заказчик", "Менеджер", "№", "Наименование", "Изготовление",
+        h1 = ["Дата", "Решение", "Заказчик", "Менеджер", "№", "Наименование", "Изготовление",
               "Конструктор", "", "Прижимы", "", "Пневматика", "", "Мотор", "",
               "Металл", "", "Обработка", "", "Сборка", "", "3D сканирование", "",
               "Покраска", "Итого с/с", "Итого с/с с коэфф", "Итого продажа без НДС"]
-        h2 = ["Заказчик", "Менеджер", "№", "Наименование", "Изготовление",
+        h2 = ["Дата", "Решение", "Заказчик", "Менеджер", "№", "Наименование", "Изготовление",
               "Дней", "Стоимость", "кол-во", "Стоимость", "кол-во", "Стоимость",
               "кол-во", "Стоимость", "Вес", "Стоимость", "Часы", "Стоимость",
               "Часы", "Стоимость", "дней", "Стоимость", "Покраска",
@@ -879,7 +1089,7 @@ class ToolingCalcDialog(tk.Toplevel):
             ws.row_dimensions[row].height = 34
 
         fs = wb.create_sheet("Итоговая цена")
-        fs.append(["Заказчик", "Менеджер", "№", "Наименование", "Цена без НДС",
+        fs.append(["Дата", "Решение", "Заказчик", "Менеджер", "№", "Наименование", "Цена без НДС",
                    "Цена с НДС", "СРОК кол-во", "СРОК единицы", "Примечание"])
         for c in fs[1]:
             c.font = bold
@@ -888,62 +1098,66 @@ class ToolingCalcDialog(tk.Toplevel):
         for it in data:
             cn = self.cust_name(it.get("customer_id"))
             mn = self.mgr_name(it.get("manager_id"))
-            ws.cell(r, 1, cn)
-            ws.cell(r, 2, mn)
-            ws.cell(r, 3, it["number"])
-            ws.cell(r, 4, it["name"])
-            ws.cell(r, 5, it["make"])
-            pairs = [("c_days", 6, 7, 1), ("cl_qty", 8, 9, 2), ("pn_qty", 10, 11, 3),
-                     ("mo_qty", 12, 13, 4), ("mt_kg", 14, 15, 5), ("ma_h", 16, 17, 6),
-                     ("as_h", 18, 19, 7), ("sc_days", 20, 21, 8)]
+            ws.cell(r, 1, pdate(it.get("item_date")))
+            ws.cell(r, 2, it.get("decision") or "")
+            ws.cell(r, 3, cn)
+            ws.cell(r, 4, mn)
+            ws.cell(r, 5, it["number"])
+            ws.cell(r, 6, it["name"])
+            ws.cell(r, 7, it["make"])
+            pairs = [("c_days", 8, 9, 1), ("cl_qty", 10, 11, 2), ("pn_qty", 12, 13, 3),
+                     ("mo_qty", 14, 15, 4), ("mt_kg", 16, 17, 5), ("ma_h", 18, 19, 6),
+                     ("as_h", 20, 21, 7), ("sc_days", 22, 23, 8)]
             for key, cq, cc, srow in pairs:
                 ws.cell(r, cq, num(it[key]))
                 _rk, _sk, _u = RATE_OF[key]
                 _own = it.get(_rk)
                 _ref = ("Настройки!$B$%d" % srow) if (_own is None or str(_own).strip() == "") else repr(num(_own))
                 ws.cell(r, cc, "=%s%d*%s" % (get_column_letter(cq), r, _ref))
-            ws.cell(r, 22, num(it["paint"]))
-            ws.cell(r, 23, "=SUM(G{0},I{0},K{0},M{0},O{0},Q{0},S{0},U{0},V{0})".format(r))
+            ws.cell(r, 24, num(it["paint"]))
+            ws.cell(r, 25, "=SUM(I{0},K{0},M{0},O{0},Q{0},S{0},U{0},W{0},X{0})".format(r))
             _kc, _ks = it.get("k_cost"), it.get("k_sale")
             _rc = "Настройки!$B$9" if (_kc is None or str(_kc).strip() == "") else repr(num(_kc))
             _rs = "Настройки!$B$10" if (_ks is None or str(_ks).strip() == "") else repr(num(_ks))
-            ws.cell(r, 24, "=W%d*%s" % (r, _rc))
-            ws.cell(r, 25, "=X%d*%s" % (r, _rs))
+            ws.cell(r, 26, "=Y%d*%s" % (r, _rc))
+            ws.cell(r, 27, "=Z%d*%s" % (r, _rs))
             fr = r - 1
-            fs.cell(fr, 1, cn)
-            fs.cell(fr, 2, mn)
-            fs.cell(fr, 3, it["number"])
-            fs.cell(fr, 4, it["name"])
-            fs.cell(fr, 5, "=Расчеты!Y%d" % r)
-            fs.cell(fr, 6, "=E%d*(1+Настройки!$B$11/100)" % fr)
-            fs.cell(fr, 7, num(it["term_qty"]))
-            fs.cell(fr, 8, it["term_unit"])
-            fs.cell(fr, 9, it["note"])
+            fs.cell(fr, 1, pdate(it.get("item_date")))
+            fs.cell(fr, 2, it.get("decision") or "")
+            fs.cell(fr, 3, cn)
+            fs.cell(fr, 4, mn)
+            fs.cell(fr, 5, it["number"])
+            fs.cell(fr, 6, it["name"])
+            fs.cell(fr, 7, "=Расчеты!AA%d" % r)
+            fs.cell(fr, 8, "=G%d*(1+Настройки!$B$11/100)" % fr)
+            fs.cell(fr, 9, num(it["term_qty"]))
+            fs.cell(fr, 10, it["term_unit"])
+            fs.cell(fr, 11, it["note"])
             r += 1
         last = r - 1
 
-        ws.cell(r, 4, "ИТОГО")
-        for col in (6, 8, 10, 12, 14, 16, 18, 20, 22,
-                    7, 9, 11, 13, 15, 17, 19, 21, 23, 24, 25):
+        ws.cell(r, 6, "ИТОГО")
+        for col in (8, 10, 12, 14, 16, 18, 20, 22, 24,
+                    9, 11, 13, 15, 17, 19, 21, 23, 25, 26, 27):
             L = get_column_letter(col)
             ws.cell(r, col, "=SUM(%s3:%s%d)" % (L, L, last))
         for c in ws[r]:
             c.font = bold
             c.fill = fill
-        fs.cell(last, 4, "ИТОГО")
-        fs.cell(last, 5, "=SUM(E2:E%d)" % (last - 1))
-        fs.cell(last, 6, "=SUM(F2:F%d)" % (last - 1))
+        fs.cell(last, 6, "ИТОГО")
+        fs.cell(last, 7, "=SUM(G2:G%d)" % (last - 1))
+        fs.cell(last, 8, "=SUM(H2:H%d)" % (last - 1))
         for c in fs[last]:
             c.font = bold
             c.fill = fill
 
         for row in ws.iter_rows(min_row=3):
             for c in row:
-                if c.column in (7, 9, 11, 13, 15, 17, 19, 21, 22, 23, 24, 25):
+                if c.column in (9, 11, 13, 15, 17, 19, 21, 23, 24, 25, 26, 27):
                     c.number_format = '#,##0.00 ₽'
         for row in fs.iter_rows(min_row=2):
             for c in row:
-                if c.column in (5, 6):
+                if c.column in (7, 8):
                     c.number_format = '#,##0.00 ₽'
         ws.column_dimensions["A"].width = 30
         ws.column_dimensions["B"].width = 24
@@ -952,7 +1166,7 @@ class ToolingCalcDialog(tk.Toplevel):
         fs.column_dimensions["B"].width = 24
         fs.column_dimensions["D"].width = 30
         fs.column_dimensions["I"].width = 40
-        ws.freeze_panes = "F3"
+        ws.freeze_panes = "H3"
         try:
             wb.save(path)
             messagebox.showinfo("Экспорт",
