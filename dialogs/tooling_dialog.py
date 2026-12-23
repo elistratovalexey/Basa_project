@@ -344,6 +344,11 @@ class ToolingCalcDialog(tk.Toplevel):
             if _c not in _ih:
                 c.execute("ALTER TABLE tooling_items ADD COLUMN %s TEXT DEFAULT ''" % _c)
         c.commit()
+        for _r in c.execute("SELECT id, updated_at FROM tooling_items "
+                            "WHERE IFNULL(item_date,'')=''").fetchall():
+            _d = pdate(_r[1]) or TODAY()
+            c.execute("UPDATE tooling_items SET item_date=? WHERE id=?", (_d, _r[0]))
+        c.commit()
         have = {r[1] for r in c.execute("PRAGMA table_info(tooling_items)")}
         for col in ("customer_id", "manager_id"):
             if col not in have:
@@ -489,7 +494,7 @@ class ToolingCalcDialog(tk.Toplevel):
                 elif k == "num":
                     vals.append(r.get("number", ""))
                 elif k == "item_date":
-                    vals.append(pdate(r.get("item_date")))
+                    vals.append(pdate(r.get("item_date")) or pdate(r.get("updated_at")))
                 elif k in ("name", "make", "decision"):
                     vals.append(r.get(k, ""))
                 elif k == "paint":
@@ -503,7 +508,7 @@ class ToolingCalcDialog(tk.Toplevel):
                     sums[k] = sums.get(k, 0) + num(r.get(k))
             self.tree.insert("", tk.END, iid=str(r["id"]), values=vals, tags=tags)
             self.ftree.insert("", tk.END, iid=str(r["id"]), tags=tags, values=(
-                pdate(r.get("item_date")), r.get("decision") or "",
+                pdate(r.get("item_date")) or pdate(r.get("updated_at")), r.get("decision") or "",
                 cn, mn, r["number"], r["name"], money(c["sale"]), money(c["sale_vat"]),
                 qty(r["term_qty"]), r["term_unit"], r["note"]))
         tv = []
@@ -714,8 +719,9 @@ class ToolingCalcDialog(tk.Toplevel):
     def add(self):
         n = self.db.conn.execute("SELECT IFNULL(MAX(number),0)+1 n FROM tooling_items").fetchone()["n"]
         self.db.conn.execute(
-            "INSERT INTO tooling_items (number,name,project_name,updated_at) VALUES (?,?,?,?)",
-            (n, "Новая оснастка", self.project, datetime.now().strftime("%d.%m.%Y %H:%M:%S")))
+            "INSERT INTO tooling_items (number,name,project_name,item_date,updated_at) VALUES (?,?,?,?,?)",
+            (n, "Новая оснастка", self.project, TODAY(),
+             datetime.now().strftime("%d.%m.%Y %H:%M:%S")))
         self.db.conn.commit()
         rid = self.db.conn.execute("SELECT last_insert_rowid() i").fetchone()["i"]
         self.reload()
@@ -1006,7 +1012,7 @@ class ToolingCalcDialog(tk.Toplevel):
                     "term_qty": num(e_tq.get()), "term_unit": c_tu.get(),
                     "note": t_note.get("1.0", tk.END).strip(),
                     "updated_at": datetime.now().strftime("%d.%m.%Y %H:%M:%S")}
-            vals["item_date"] = pdate(e_date.get())
+            vals["item_date"] = pdate(e_date.get()) or TODAY()
             vals["decision"] = c_dec.get().strip()
             for k in ents:
                 vals[k] = num(ents[k].get())
