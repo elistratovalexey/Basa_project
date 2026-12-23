@@ -2,6 +2,33 @@ import tkinter as tk
 from tkinter import ttk, messagebox
 from datetime import datetime
 
+
+def _term_words(n, unit):
+    """Единица срока в нужной форме: 60 рабочих дней, 1 рабочий день, 2 рабочих дня."""
+    u = str(unit or "").strip().lower()
+    if "раб" in u:
+        forms = ("рабочий день", "рабочих дня", "рабочих дней")
+    elif "календ" in u or u in ("дни", "дней", "дн", "дн.", "день"):
+        forms = ("календарный день", "календарных дня", "календарных дней")
+    elif "нед" in u or u in ("week", "weeks", "hafta"):
+        forms = ("неделя", "недели", "недель")
+    elif "мес" in u or u in ("month", "months", "ay"):
+        forms = ("месяц", "месяца", "месяцев")
+    else:
+        return str(unit or "").strip()
+    try:
+        v = abs(int(float(str(n).replace(",", "."))))
+    except (TypeError, ValueError):
+        return forms[2]
+    d, r = v % 100, v % 10
+    if 11 <= d <= 19:
+        return forms[2]
+    if r == 1:
+        return forms[0]
+    if 2 <= r <= 4:
+        return forms[1]
+    return forms[2]
+
 class PaymentScheduleDialog(tk.Toplevel):
     def __init__(self, parent, db_manager, spec_id, total_amount):
         super().__init__(parent)
@@ -266,25 +293,28 @@ class PaymentScheduleDialog(tk.Toplevel):
             project = r[0] if r else ""
         except Exception:
             pass
-        names, term, unit = [], "", ""
+        names = []
+        it_term, it_unit = "", ""
         try:
             for it in c.execute("SELECT name, delivery_term, delivery_unit "
                                 "FROM purchase_spec_items WHERE spec_id=? ORDER BY id", (self.spec_id,)):
                 d = dict(it)
                 if d.get("name"):
                     names.append(str(d["name"]).strip())
-                if not term and d.get("delivery_term"):
-                    term = str(d["delivery_term"])
-                    unit = str(d.get("delivery_unit") or "")
+                if not it_term and d.get("delivery_term"):
+                    it_term = str(d["delivery_term"])
+                    it_unit = str(d.get("delivery_unit") or "")
         except Exception:
             pass
         subject = "; ".join(names) if names else (sp.get("name") or "товары по счёту")
         pay_title = str(sp.get("name") or "").strip() or subject
         if len(subject) > 300:
             subject = subject[:297] + "..."
+        term = str(sp.get("delivery_term") or "").strip()
+        unit = str(sp.get("delivery_unit") or "").strip()
         if not term:
-            term = str(sp.get("delivery_term") or "")
-            unit = str(sp.get("delivery_unit") or "")
+            term, unit = it_term, it_unit
+        term_text = (term + " " + _term_words(term, unit)).strip() if term else "—"
         ship = str(sp.get("delivery_date") or "")
         if not ship:
             try:
@@ -308,8 +338,8 @@ class PaymentScheduleDialog(tk.Toplevel):
                      % (percent or "0", money(amount), subject, project or "—",
                         money(self.total_amount)))
         details = ("Для реализации проекта %s необходимо закупить %s "
-                   "Срок поставки до %s %s. Срок отгрузки по проекту %s"
-                   % (project or "—", subject, term or "—", unit or "", ship or "—"))
+                   "Срок поставки до %s. Срок отгрузки по проекту %s"
+                   % (project or "—", subject, term_text, ship or "—"))
         try:
             from dialogs.zrs_dialog import ensure as zensure, pdate as zpdate, ZrsDialog
         except ImportError as e:
