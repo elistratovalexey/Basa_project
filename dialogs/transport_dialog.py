@@ -2317,7 +2317,7 @@ class TransportDialog(tk.Toplevel):
             mxw = max(mxw, w); mxh = max(mxh, h)
             row += 1
         ws.cell(row, 2, "ИТОГО").font = bold
-        for i, val in ((3, tw), (4, tl), (5, mxw), (6, mxh), (7, round(tv, 5))):
+        for i, val in ((3, tw), (7, round(tv, 5))):
             c = ws.cell(row, i, val)
             c.font = bold
             c.number_format = "0.####"
