@@ -413,17 +413,31 @@ class PurchaseSpecTab:
 
     def _sort_key(self, row, key):
         from dialogs.pru_inline import payer_get
+        from datetime import datetime as _dt
+        try:
+            r = dict(row)
+        except Exception:
+            r = row if isinstance(row, dict) else {}
         if key == "payer":
-            return str(payer_get(self.db_manager.conn, getattr(self.app, "current_project", "") or "", row.get("id")) or "").lower()
+            return (1, 0, str(payer_get(self.db_manager.conn,
+                    getattr(self.app, "current_project", "") or "", r.get("id")) or "").lower())
         if key in ("paid", "received"):
-            return int(row.get("fully_paid" if key == "paid" else "received") or 0)
+            return (0, float(r.get("fully_paid" if key == "paid" else "received") or 0), "")
         if key == "description":
-            return str(row.get("name") or "").lower()
-        v = row.get(key)
+            return (1, 0, str(r.get("name") or "").lower())
+        if key in ("invoice_date", "payment_date", "delivery_date"):
+            t = str(r.get(key) or "").strip()
+            for f in ("%d.%m.%Y", "%d.%m.%y", "%d-%m-%y", "%Y-%m-%d"):
+                try:
+                    return (0, float(_dt.strptime(t, f).toordinal()), "")
+                except ValueError:
+                    pass
+            return (1, 0, t.lower())
+        v = r.get(key)
         if isinstance(v, (int, float)):
             return (0, float(v), "")
         try:
-            return (0, float(str(v).replace(",", ".")), "")
+            return (0, float(str(v).replace(" ", "").replace("\u00a0", "").replace(",", ".")), "")
         except (TypeError, ValueError):
             return (1, 0, str(v or "").lower())
 
@@ -458,7 +472,7 @@ class PurchaseSpecTab:
         project_id = self.db_manager.get_project_id(self.app.current_project)
         if not project_id:
             return
-        specs = self.db_manager.get_purchase_specifications(project_id)
+        specs = [dict(r) for r in self.db_manager.get_purchase_specifications(project_id)]
         sk, sd, _ik, _idd = get_sort(self.db_manager.conn)
         if sk:
             specs = sorted(specs, key=lambda r: self._sort_key(r, sk), reverse=bool(sd))
@@ -493,9 +507,9 @@ class PurchaseSpecTab:
             paid_mark = "✓" if spec['fully_paid'] else ""
             received_mark = "✓" if spec['received'] else ""
             self.spec_tree.insert("", tk.END, values=(
-                spec['invoice_date'] or "", _payer_of(spec['id']), spec['id'],
+                spec.get('invoice_date') or "", _payer_of(spec['id']), spec['id'],
                 spec['supplier'] or "", spec['name'] or "",
-                spec['total_no_vat'] or 0, spec['total'] or 0, spec['currency'] or "",
+                spec.get('total_no_vat') or 0, spec['total'] or 0, spec['currency'] or "",
                 spec['delivery_term'] or 0, spec['delivery_unit'] or "",
                 spec['payment_date'] or "", spec['delivery_date'] or "",
                 paid_mark, received_mark, spec['delivery_address'] or "", spec['note'] or ""))
@@ -553,7 +567,7 @@ class PurchaseSpecTab:
             if hasattr(self, 'lbl_total_bottom'):
                 self.lbl_total_bottom.config(text="Итого: 0.00 RUB")
             return
-        items = self.db_manager.get_purchase_spec_items(self.current_spec_id)
+        items = [dict(r) for r in self.db_manager.get_purchase_spec_items(self.current_spec_id)]
         _sk, _sd, ik, idd = get_sort(self.db_manager.conn)
         if ik:
             items = sorted(items, key=lambda r: self._sort_key(r, ik), reverse=bool(idd))
@@ -569,8 +583,8 @@ class PurchaseSpecTab:
             total += item_total
             self.items_tree.insert("", tk.END, values=(
                 item['id'], idx, item['name'] or "", item['quantity'] or 0,
-                item['price_no_vat'] or 0, item['price'] or 0,
-                item['total_no_vat'] or 0, item_total,
+                item.get('price_no_vat') or 0, item['price'] or 0,
+                item.get('total_no_vat') or 0, item_total,
                 item['delivery_term'] or "", item['delivery_unit'] or ""))
         text = f"Итого: {total:.2f} RUB"
         self.lbl_total.config(text=text)
