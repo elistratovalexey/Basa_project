@@ -186,4 +186,24 @@ class PurchaseSpecDialog(tk.Toplevel):
             'delivery_address': self.combo_delivery_address.get(),
             'note': self.entry_note.get("1.0", tk.END).strip(),
         }
-        self.destroy()
+        self.destroy()
+
+
+# ================= кнопка «Отправить задачу» =================
+try:
+    from dialogs.spec_task_mail import attach as _attach_task
+except ImportError:
+    from spec_task_mail import attach as _attach_task
+
+if not getattr(PurchaseSpecDialog, "_task_button_patched", False):
+    _orig_spec_init = PurchaseSpecDialog.__init__
+
+    def _spec_init_with_task(self, *a, **k):
+        _orig_spec_init(self, *a, **k)
+        try:
+            self.after(120, lambda: _attach_task(self, a, k))
+        except Exception as _e:
+            print("[task_mail]", _e)
+
+    PurchaseSpecDialog.__init__ = _spec_init_with_task
+    PurchaseSpecDialog._task_button_patched = True
