@@ -53,12 +53,15 @@ def attach(win, args=(), kwargs=None):
         return False
     conn = db.conn
 
-    btn, e_total = None, None
+    btn, anchor = None, None
     labels = {}
     for w in _all(win):
         if isinstance(w, (ttk.Label, tk.Label)):
             try:
-                labels[str(w.cget("text")).strip().rstrip(":").strip().lower()] = w
+                t = str(w.cget("text")).strip().rstrip(":").strip().lower()
+                labels[t] = w
+                if t == "поставщик":
+                    anchor = w
             except Exception:
                 pass
         if isinstance(w, (ttk.Button, tk.Button)):
@@ -69,6 +72,8 @@ def attach(win, args=(), kwargs=None):
                 pass
     if btn is None:
         return False
+    if anchor is None:
+        anchor = labels.get("наименование") or labels.get("сумма")
 
     def field_of(name):
         lw = labels.get(name)
@@ -102,14 +107,45 @@ def attach(win, args=(), kwargs=None):
         rate = 22.0
     k = 1 + rate / 100.0
 
-    host = btn.master.master if btn.master is not None else win
-    box = ttk.LabelFrame(host, text="Дата счёта · Плательщик · Сумма без НДС (ставка %g%%)" % rate,
-                         padding=6)
-    try:
-        box.pack(fill="x", padx=10, pady=(0, 6), before=btn.master)
-    except Exception:
+    # --- контейнер и менеджер геометрии берём от формы, а не от кнопок ---
+    host = anchor.master if anchor is not None else btn.master
+    mgr = "pack"
+    base = 0
+    if anchor is not None:
         try:
-            box.pack(fill="x", padx=10, pady=(0, 6))
+            mgr = anchor.winfo_manager() or "pack"
+        except Exception:
+            mgr = "pack"
+    if mgr == "grid":
+        rows = []
+        for c in host.winfo_children():
+            try:
+                gi = c.grid_info()
+                if gi:
+                    rows.append(int(gi.get("row", 0)))
+            except Exception:
+                pass
+        base = (max(rows) + 1) if rows else 0
+
+    box = ttk.LabelFrame(host, text="Дата счёта · Плательщик · Сумма без НДС (НДС %g%%)" % rate,
+                         padding=6)
+    placed = False
+    if mgr == "grid":
+        try:
+            box.grid(row=base, column=0, columnspan=8, sticky="ew", pady=(8, 0))
+            placed = True
+        except Exception:
+            placed = False
+    if not placed:
+        try:
+            box.pack(fill="x", padx=10, pady=(8, 0))
+            placed = True
+        except Exception:
+            placed = False
+    if not placed:
+        try:
+            box = ttk.LabelFrame(win, text="Дата счёта · Плательщик · Сумма без НДС", padding=6)
+            box.pack(fill="x", padx=10, pady=(8, 0))
         except Exception:
             return False
 
@@ -193,10 +229,8 @@ def attach(win, args=(), kwargs=None):
     if e_total is not None:
         e_total.bind("<KeyRelease>", from_total, add="+")
         e_novat.bind("<KeyRelease>", from_novat, add="+")
-        ttk.Button(box, text="← из суммы", width=11, command=from_total).grid(
-            row=0, column=4, padx=(8, 0))
-        ttk.Button(box, text="→ в сумму", width=11, command=from_novat).grid(
-            row=0, column=5, padx=(4, 0))
+        ttk.Button(box, text="← из суммы", width=11, command=from_total).grid(row=0, column=4, padx=(8, 0))
+        ttk.Button(box, text="→ в сумму", width=11, command=from_novat).grid(row=0, column=5, padx=(4, 0))
 
     parent = win.master
     orig = str(btn.cget("command"))
@@ -227,11 +261,9 @@ def attach(win, args=(), kwargs=None):
             def _apply(sid=spec_id, val=inv, p=project, pv=pay, n=nv):
                 try:
                     if val:
-                        conn.execute("UPDATE purchase_specifications SET invoice_date=? WHERE id=?",
-                                     (val, sid))
+                        conn.execute("UPDATE purchase_specifications SET invoice_date=? WHERE id=?", (val, sid))
                     if n:
-                        conn.execute("UPDATE purchase_specifications SET total_no_vat=? WHERE id=?",
-                                     (n, sid))
+                        conn.execute("UPDATE purchase_specifications SET total_no_vat=? WHERE id=?", (n, sid))
                     payer_set(conn, p, sid, pv)
                     conn.commit()
                 except Exception as e:
@@ -250,11 +282,9 @@ def attach(win, args=(), kwargs=None):
                         return
                     sid, pid = r[0], r[1]
                     if inv:
-                        conn.execute("UPDATE purchase_specifications SET invoice_date=? WHERE id=?",
-                                     (inv, sid))
+                        conn.execute("UPDATE purchase_specifications SET invoice_date=? WHERE id=?", (inv, sid))
                     if nv:
-                        conn.execute("UPDATE purchase_specifications SET total_no_vat=? WHERE id=?",
-                                     (nv, sid))
+                        conn.execute("UPDATE purchase_specifications SET total_no_vat=? WHERE id=?", (nv, sid))
                     pr = conn.execute("SELECT name FROM projects WHERE id=?", (pid,)).fetchone()
                     payer_set(conn, pr[0] if pr else "", sid, pay)
                     conn.commit()
