@@ -93,7 +93,10 @@ def attach(win, args=(), kwargs=None):
     except Exception:
         e_date = ttk.Entry(form, width=14)
     e_date.delete(0, tk.END)
-    e_date.insert(0, _norm(data.get("invoice_date")) or __import__("datetime").datetime.now().strftime(DFMT))
+    _cur = _norm(data.get("invoice_date"))
+    if not _cur and not spec_id:
+        _cur = __import__("datetime").datetime.now().strftime(DFMT)
+    e_date.insert(0, _cur)
     e_date.grid(row=base, column=1, sticky="w", pady=(6, 0))
 
     ttk.Label(form, text="Плательщик:").grid(row=base + 1, column=0, sticky="w", padx=(0, 5), pady=(6, 0))
@@ -129,14 +132,21 @@ def attach(win, args=(), kwargs=None):
         if not saved:
             return
         if spec_id:
+            def _apply(sid=spec_id, val=inv, p=project, pv=pay):
+                try:
+                    if val:
+                        conn.execute("UPDATE purchase_specifications SET invoice_date=? WHERE id=?",
+                                     (val, sid))
+                        print("[spec_fields] дата счёта #%s = %s" % (sid, val))
+                    payer_set(conn, p, sid, pv)
+                    conn.commit()
+                except Exception as e:
+                    print("[spec_fields]", e)
+            _apply()
             try:
-                if inv:
-                    conn.execute("UPDATE purchase_specifications SET invoice_date=? WHERE id=?",
-                                 (inv, spec_id))
-                payer_set(conn, project, spec_id, pay)
-                conn.commit()
-            except Exception as e:
-                print("[spec_fields]", e)
+                parent.after(450, _apply)
+            except Exception:
+                pass
         else:
             def apply_latest():
                 try:

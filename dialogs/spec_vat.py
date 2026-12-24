@@ -19,9 +19,15 @@ def ensure(conn):
                  "(id INTEGER PRIMARY KEY, sk TEXT DEFAULT '', sd INTEGER DEFAULT 0, "
                  "ik TEXT DEFAULT '', id_ INTEGER DEFAULT 0)")
     conn.execute("INSERT OR IGNORE INTO purchase_spec_ui (id) VALUES (1)")
-    today = datetime.now().strftime("%d.%m.%Y")
-    conn.execute("UPDATE purchase_specifications SET invoice_date=? "
-                 "WHERE IFNULL(invoice_date,'')=''", (today,))
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(purchase_spec_ui)")}
+    if "backfilled" not in cols:
+        conn.execute("ALTER TABLE purchase_spec_ui ADD COLUMN backfilled INTEGER DEFAULT 0")
+    done = conn.execute("SELECT backfilled FROM purchase_spec_ui WHERE id=1").fetchone()
+    if not (done and done[0]):
+        today = datetime.now().strftime("%d.%m.%Y")
+        conn.execute("UPDATE purchase_specifications SET invoice_date=? "
+                     "WHERE IFNULL(invoice_date,'')=''", (today,))
+        conn.execute("UPDATE purchase_spec_ui SET backfilled=1 WHERE id=1")
     conn.commit()
 
 

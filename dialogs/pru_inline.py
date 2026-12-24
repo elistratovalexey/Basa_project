@@ -211,7 +211,14 @@ def install(tab):
                 ent.bind("<Return>", lambda ev: commit(ent.get()))
                 ent.bind("<Tab>", lambda ev: commit(ent.get()))
                 ent.bind("<Escape>", lambda ev: kill())
-                if not hasattr(ent, "entry"):
+                if hasattr(ent, "entry"):
+                    _orig_set = ent.set
+
+                    def _set_commit(v, w=ent, f=_orig_set):
+                        f(v)
+                        commit(w.get())
+                    ent.set = _set_commit
+                else:
                     ent.bind("<FocusOut>", lambda ev: commit(ent.get()))
                 ed["w"] = ent
                 return
