@@ -100,6 +100,15 @@ tk.Toplevel.grab_set = _safe_toplevel_grab_set
 
 
 class ProjectManagerApp:
+    def open_passports(self):
+        """Паспортные данные сотрудников."""
+        try:
+            from dialogs.passport_dialog import PassportDialog
+        except ImportError as e:
+            messagebox.showerror("Паспортные данные", "Модуль недоступен: " + str(e))
+            return
+        PassportDialog(self.root, self.db_manager,
+                       getattr(self, "current_project", "") or "", self)
     def open_zrs(self):
         """ЗРС"""
         try:
@@ -579,6 +588,8 @@ class ProjectManagerApp:
                    command=self.open_transport).pack(side=tk.LEFT, padx=10)
         ttk.Button(nav, text="Расчёт оснастки", style='Orders.TButton',
                    command=self.open_tooling_calc).pack(side=tk.LEFT, padx=10)
+        ttk.Button(nav, text="Паспортные данные",
+                   command=self.open_passports).pack(side=tk.LEFT, padx=10)
 
         ttk.Label(frame_project, text="Проект:").grid(row=1, column=0, sticky="w", pady=5)
         self.combo_projects = ttk.Combobox(frame_project, state="readonly", width=40)
