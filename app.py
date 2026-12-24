@@ -100,6 +100,15 @@ tk.Toplevel.grab_set = _safe_toplevel_grab_set
 
 
 class ProjectManagerApp:
+    def open_letters(self):
+        """Отправка писем и корреспонденции."""
+        try:
+            from dialogs.letters_dialog import LettersDialog
+        except ImportError as e:
+            messagebox.showerror("Отправка писем", "Модуль недоступен: " + str(e))
+            return
+        LettersDialog(self.root, self.db_manager,
+                      getattr(self, "current_project", "") or "", self)
     def open_passports(self):
         """Паспортные данные сотрудников."""
         try:
@@ -590,6 +599,8 @@ class ProjectManagerApp:
                    command=self.open_tooling_calc).pack(side=tk.LEFT, padx=10)
         ttk.Button(nav, text="Паспортные данные",
                    command=self.open_passports).pack(side=tk.LEFT, padx=10)
+        ttk.Button(nav, text="Отправка писем",
+                   command=self.open_letters).pack(side=tk.LEFT, padx=10)
 
         ttk.Label(frame_project, text="Проект:").grid(row=1, column=0, sticky="w", pady=5)
         self.combo_projects = ttk.Combobox(frame_project, state="readonly", width=40)
