@@ -207,3 +207,23 @@ if not getattr(PurchaseSpecDialog, "_task_button_patched", False):
 
     PurchaseSpecDialog.__init__ = _spec_init_with_task
     PurchaseSpecDialog._task_button_patched = True
+
+
+# ================= Дата счёта и Плательщик =================
+try:
+    from dialogs.spec_fields_ext import attach as _attach_fields
+except ImportError:
+    from spec_fields_ext import attach as _attach_fields
+
+if not getattr(PurchaseSpecDialog, "_fields_ext_patched", False):
+    _orig_fields_init = PurchaseSpecDialog.__init__
+
+    def _spec_init_with_fields(self, *a, **k):
+        _orig_fields_init(self, *a, **k)
+        try:
+            self.after(160, lambda: _attach_fields(self, a, k))
+        except Exception as _e:
+            print("[spec_fields]", _e)
+
+    PurchaseSpecDialog.__init__ = _spec_init_with_fields
+    PurchaseSpecDialog._fields_ext_patched = True

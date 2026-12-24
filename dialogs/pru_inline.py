@@ -18,6 +18,22 @@ ITEM_MAP = {"name": "name", "quantity": "quantity", "price_no_vat": "price_no_va
             "delivery_term": "delivery_term", "delivery_unit": "delivery_unit"}
 NUMS = {"total", "total_no_vat", "quantity", "price", "price_no_vat", "delivery_term"}
 
+DATEK = {"invoice_date", "payment_date", "delivery_date"}
+
+
+def _norm_date(v):
+    """Любой формат -> ДД.ММ.ГГГГ (как хранится в этой вкладке)."""
+    from datetime import datetime as _dt
+    t = str(v or "").strip()
+    if not t:
+        return ""
+    for f in ("%d.%m.%Y", "%d-%m-%y", "%d.%m.%y", "%Y-%m-%d", "%d/%m/%Y"):
+        try:
+            return _dt.strptime(t, f).strftime("%d.%m.%Y")
+        except ValueError:
+            pass
+    return t
+
 
 def ensure(conn):
     conn.execute("""CREATE TABLE IF NOT EXISTS pru_payer (
@@ -132,6 +148,8 @@ def install(tab):
                             v = float(str(v).replace(" ", "").replace(",", "."))
                         except ValueError:
                             v = 0
+                    elif f in DATEK:
+                        v = _norm_date(v)
                     conn.execute("UPDATE %s SET %s=? WHERE id=?" % (table, f), (v, rid))
                     conn.commit()
                     if table == "purchase_spec_items" and f in ("quantity", "price"):
@@ -179,6 +197,23 @@ def install(tab):
                 cb.bind("<<ComboboxSelected>>", lambda ev: commit(cb.get()))
                 cb.bind("<Escape>", lambda ev: kill())
                 ed["w"] = fr
+                return
+            if key in DATEK:
+                try:
+                    from dialogs.date_entry import DateEntry
+                    ent = DateEntry(tree, width=10)
+                except Exception:
+                    ent = ttk.Entry(tree)
+                ent.delete(0, tk.END)
+                ent.insert(0, _norm_date(cur))
+                ent.place(x=x, y=y, width=w + 34, height=h)
+                ent.focus_set()
+                ent.bind("<Return>", lambda ev: commit(ent.get()))
+                ent.bind("<Tab>", lambda ev: commit(ent.get()))
+                ent.bind("<Escape>", lambda ev: kill())
+                if not hasattr(ent, "entry"):
+                    ent.bind("<FocusOut>", lambda ev: commit(ent.get()))
+                ed["w"] = ent
                 return
             ent = ttk.Entry(tree)
             ent.insert(0, str(cur))
