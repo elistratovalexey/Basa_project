@@ -116,12 +116,12 @@ def map_header(h):
         return "snils"
     if "инн" in t:
         return "inn"
+    if "адрес" in t or "регистрац" in t or "фактич" in t or "прожив" in t:
+        if "временн" in t or "фактич" in t or "прожив" in t:
+            return "live_address"
+        return "reg_address"
     if "паспорт" in t:
         return "passport"
-    if "временн" in t or "фактич" in t:
-        return "live_address"
-    if "регистрац" in t:
-        return "reg_address"
     if "месторождения" in t:
         return "birth_place"
     if "датарождения" in t:
