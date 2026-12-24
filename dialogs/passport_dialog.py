@@ -179,6 +179,59 @@ def read_sheet(path):
     raise RuntimeError("Поддерживаются .xlsx, .xls, .csv")
 
 
+def _nk(v):
+    """Ключ сравнения: без регистра, пробелов, пунктуации; ё -> е."""
+    return re.sub(r"[^а-яa-z0-9]", "", str(v or "").lower().replace("ё", "е"))
+
+
+def _dg(v):
+    return re.sub(r"\D", "", str(v or ""))
+
+
+def find_match(conn, rec):
+    """Частичное совпадение: (id, причина) либо (None, причина отказа)."""
+    ln, fn, mn = _nk(rec.get("last_name")), _nk(rec.get("first_name")), _nk(rec.get("middle_name"))
+    bd = pdate(rec.get("birth_date"))
+    pas, sn, inn, ph = (_dg(rec.get("passport")), _dg(rec.get("snils")),
+                        _dg(rec.get("inn")), _dg(rec.get("phone")))
+    best, top, why, tie = None, 0, "", False
+    for r in conn.execute("SELECT * FROM passports"):
+        d = dict(r)
+        sc, w = 0, []
+        rln, rfn, rmn = _nk(d.get("last_name")), _nk(d.get("first_name")), _nk(d.get("middle_name"))
+        rbd = pdate(d.get("birth_date"))
+        if pas and _dg(d.get("passport")) == pas:
+            sc += 100; w.append("паспорт")
+        if sn and _dg(d.get("snils")) == sn:
+            sc += 100; w.append("СНИЛС")
+        if inn and _dg(d.get("inn")) == inn:
+            sc += 100; w.append("ИНН")
+        three = bool(ln and fn and mn and ln == rln and fn == rfn and mn == rmn)
+        two = bool(ln and fn and ln == rln and fn == rfn)
+        deq = bool(bd and rbd and bd == rbd)
+        if three and deq:
+            sc += 90; w.append("ФИО+дата")
+        elif three:
+            sc += 70; w.append("ФИО")
+        elif two and deq:
+            sc += 65; w.append("фамилия+имя+дата")
+        elif two:
+            sc += 40; w.append("фамилия+имя")
+        elif ln and ln == rln and deq:
+            sc += 25; w.append("фамилия+дата")
+        if ph and _dg(d.get("phone")) == ph:
+            sc += 20; w.append("телефон")
+        if sc > top:
+            best, top, why, tie = d["id"], sc, ", ".join(w), False
+        elif sc == top and sc > 0 and d["id"] != best:
+            tie = True
+    if best is None or top < 40:
+        return None, ""
+    if tie:
+        return None, "неоднозначно"
+    return best, why
+
+
 def import_rows(conn, data, log=None):
     hdr_i, mapping = None, {}
     for i, row in enumerate(data[:15]):
@@ -193,6 +246,7 @@ def import_rows(conn, data, log=None):
     if hdr_i is None:
         raise RuntimeError("Не найдена строка заголовков (нужны хотя бы «Фамилия» и «Имя»).")
     added = updated = 0
+    skipped = []
     cur_org = ""
     for row in data[hdr_i + 1:]:
         cells = [("" if c is None else str(c).strip()) for c in (row or [])]
@@ -212,19 +266,22 @@ def import_rows(conn, data, log=None):
         if cur_org and not rec.get("org"):
             rec["org"] = cur_org
         if rec.get("sex"):
-            s = rec["sex"].lower()
-            rec["sex"] = "муж" if s.startswith("м") else ("жен" if s.startswith("ж") else rec["sex"])
-        ex = conn.execute(
-            "SELECT id FROM passports WHERE IFNULL(last_name,'')=? AND IFNULL(first_name,'')=? "
-            "AND IFNULL(middle_name,'')=? AND IFNULL(birth_date,'')=?",
-            (rec.get("last_name", ""), rec.get("first_name", ""),
-             rec.get("middle_name", ""), rec.get("birth_date", ""))).fetchone()
-        if ex:
+            t = rec["sex"].lower()
+            rec["sex"] = "муж" if t.startswith("м") else ("жен" if t.startswith("ж") else rec["sex"])
+        rid, why = find_match(conn, rec)
+        if rid:
             upd = {k: v for k, v in rec.items() if v and k != "num"}
             if upd:
                 conn.execute("UPDATE passports SET %s WHERE id=?" %
-                             ",".join(k + "=?" for k in upd), list(upd.values()) + [ex[0]])
+                             ",".join(k + "=?" for k in upd), list(upd.values()) + [rid])
                 updated += 1
+                if log:
+                    log("обновлён #%s (%s): %s %s" % (rid, why, rec.get("last_name", ""),
+                                                     rec.get("first_name", "")))
+        elif why == "неоднозначно":
+            skipped.append("%s %s" % (rec.get("last_name", ""), rec.get("first_name", "")))
+            if log:
+                log("пропуск (неоднозначно): %s %s" % (rec.get("last_name", ""), rec.get("first_name", "")))
         else:
             n = conn.execute("SELECT IFNULL(MAX(num),0)+1 n FROM passports").fetchone()[0]
             try:
@@ -233,12 +290,11 @@ def import_rows(conn, data, log=None):
                 rec["num"] = n
             keys = [k for k in FIELDS if k in rec]
             conn.execute("INSERT INTO passports (%s) VALUES (%s)" %
-                         (",".join(keys), ",".join("?" for _ in keys)),
-                         [rec[k] for k in keys])
+                         (",".join(keys), ",".join("?" for _ in keys)), [rec[k] for k in keys])
             added += 1
     conn.commit()
     if log:
-        log("импорт: добавлено %d, обновлено %d" % (added, updated))
+        log("импорт: добавлено %d, обновлено %d, пропущено %d" % (added, updated, len(skipped)))
     return added, updated
 
 
