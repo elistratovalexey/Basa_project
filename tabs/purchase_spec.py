@@ -82,7 +82,7 @@ class PurchaseSpecTab:
                 cols = [str(c).lower() for c in w["columns"]]
                 vals = w.item(sel[-1])["values"]
                 if "payer" in cols:
-                    vals = list(vals)[1:]
+                    vals = list(vals)[2:]
                 if not vals:
                     continue
                 try:
@@ -218,6 +218,8 @@ class PurchaseSpecTab:
         self.root = app.root
         self.current_spec_id = None
         self.current_item_id = None
+        from dialogs.spec_vat import ensure as _vat_ensure
+        _vat_ensure(self.db_manager.conn)
         self.create_ui()
 
     # ==================================================================
@@ -246,16 +248,20 @@ class PurchaseSpecTab:
         ttk.Button(btn_frame, text="Справочник номенклатуры", command=self.open_nomenclature).pack(side=tk.RIGHT, padx=5)
         ttk.Button(btn_frame, text="Справочник поставщиков", command=self.open_suppliers).pack(side=tk.RIGHT, padx=5)
 
-        cols = ("payer", "id", "supplier", "description", "total", "currency", "delivery_term",
+        cols = ("invoice_date", "payer", "id", "supplier", "description", "total_no_vat", "total", "currency", "delivery_term",
                 "delivery_unit", "payment_date", "delivery_date", "paid", "received",
                 "delivery_address", "note")
         self.spec_tree = ttk.Treeview(spec_frame, columns=cols, show="headings", height=8)
+        self.spec_tree.heading("invoice_date", text="Дата счёта")
+        self.spec_tree.column("invoice_date", width=90, anchor="center")
+        self.spec_tree.heading("total_no_vat", text="Сумма без НДС")
+        self.spec_tree.column("total_no_vat", width=95, anchor="e")
         self.spec_tree.heading("payer", text="Плательщик")
         self.spec_tree.column("payer", width=175, anchor="w")
         self.spec_tree.heading("id", text="№")
         self.spec_tree.heading("supplier", text="Поставщик")
         self.spec_tree.heading("description", text="Описание")
-        self.spec_tree.heading("total", text="Сумма")
+        self.spec_tree.heading("total", text="Сумма с НДС")
         self.spec_tree.heading("currency", text="Валюта")
         self.spec_tree.heading("delivery_term", text="Срок")
         self.spec_tree.heading("delivery_unit", text="Ед.")
@@ -287,6 +293,8 @@ class PurchaseSpecTab:
         self.spec_tree.configure(yscroll=sb.set)
         self.spec_tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
         sb.pack(side=tk.RIGHT, fill=tk.Y)
+        for _k in cols:
+            self.spec_tree.heading(_k, command=lambda kk=_k: self._sort_click("spec", kk))
         self.spec_tree.bind("<<TreeviewSelect>>", self.on_select_spec)
         self.spec_tree.bind("<Double-1>", self.on_double_click_spec)
 
@@ -315,17 +323,21 @@ class PurchaseSpecTab:
         self.lbl_total_bottom = ttk.Label(total_bottom_frame, text="Итого: 0.00", font=("Arial", 10, "bold"))
         self.lbl_total_bottom.pack(side=tk.LEFT, padx=5)
 
-        item_cols = ("id", "number", "name", "quantity", "price", "total", "delivery_term", "delivery_unit")
+        item_cols = ("id", "number", "name", "quantity", "price_no_vat", "price", "total_no_vat", "total", "delivery_term", "delivery_unit")
         self.items_tree = ttk.Treeview(items_frame, columns=item_cols, show="headings", height=10)
         self.items_tree.heading("id", text="ID")
         self.items_tree.heading("number", text="№")
         self.items_tree.heading("name", text="Наименование")
         self.items_tree.heading("quantity", text="Кол-во")
-        self.items_tree.heading("price", text="Цена")
-        self.items_tree.heading("total", text="Сумма")
+        self.items_tree.heading("price", text="Цена с НДС")
+        self.items_tree.heading("total", text="Сумма с НДС")
         self.items_tree.heading("delivery_term", text="Срок поставки")
         self.items_tree.heading("delivery_unit", text="Ед.")
 
+        self.items_tree.heading("price_no_vat", text="Цена без НДС")
+        self.items_tree.column("price_no_vat", width=85, anchor="e")
+        self.items_tree.heading("total_no_vat", text="Сумма без НДС")
+        self.items_tree.column("total_no_vat", width=90, anchor="e")
         self.items_tree.column("id", width=0, minwidth=0, stretch=False)
         self.items_tree.column("number", width=40, anchor="center")
         self.items_tree.column("name", width=250, anchor="w")
@@ -339,6 +351,8 @@ class PurchaseSpecTab:
         self.items_tree.configure(yscroll=item_sb.set)
         self.items_tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
         item_sb.pack(side=tk.RIGHT, fill=tk.Y)
+        for _k in item_cols:
+            self.items_tree.heading(_k, command=lambda kk=_k: self._sort_click("item", kk))
         self.items_tree.bind("<<TreeviewSelect>>", self.on_select_item)
 
         # === Панель редактирования позиции ===
@@ -385,6 +399,34 @@ class PurchaseSpecTab:
             print("inline:", _e)
         self.load_specs()
 
+
+    def _sort_click(self, which, key):
+        from dialogs.spec_vat import get_sort, set_sort
+        sk, sd, ik, idd = get_sort(self.db_manager.conn)
+        cur, curd = (sk, sd) if which == "spec" else (ik, idd)
+        desc = (not curd) if cur == key else False
+        set_sort(self.db_manager.conn, which, key, desc)
+        if which == "spec":
+            self.load_specs()
+        else:
+            self.load_purchase_spec_items()
+
+    def _sort_key(self, row, key):
+        from dialogs.pru_inline import payer_get
+        if key == "payer":
+            return str(payer_get(self.db_manager.conn, getattr(self.app, "current_project", "") or "", row.get("id")) or "").lower()
+        if key in ("paid", "received"):
+            return int(row.get("fully_paid" if key == "paid" else "received") or 0)
+        if key == "description":
+            return str(row.get("name") or "").lower()
+        v = row.get(key)
+        if isinstance(v, (int, float)):
+            return (0, float(v), "")
+        try:
+            return (0, float(str(v).replace(",", ".")), "")
+        except (TypeError, ValueError):
+            return (1, 0, str(v or "").lower())
+
     def open_nomenclature(self):
         from dialogs.nomenclature_dialog import NomenclatureDialog
         dialog = NomenclatureDialog(self.root, self.db_manager)
@@ -405,6 +447,7 @@ class PurchaseSpecTab:
     # ==================================================================
     def load_specs(self):
         from dialogs.pru_inline import payer_get as _pg
+        from dialogs.spec_vat import get_sort
         _proj = getattr(self.app, "current_project", "") or ""
         def _payer_of(sid):
             return _pg(self.db_manager.conn, _proj, sid)
@@ -416,8 +459,18 @@ class PurchaseSpecTab:
         if not project_id:
             return
         specs = self.db_manager.get_purchase_specifications(project_id)
-
-        # Суммируем по валютам
+        sk, sd, _ik, _idd = get_sort(self.db_manager.conn)
+        if sk:
+            specs = sorted(specs, key=lambda r: self._sort_key(r, sk), reverse=bool(sd))
+        for _k, _t, _w in (("invoice_date","Дата счёта",90),("payer","Плательщик",175),("id","№",40),
+                           ("supplier","Поставщик",120),("description","Описание",200),
+                           ("total_no_vat","Сумма без НДС",95),("total","Сумма с НДС",80),
+                           ("currency","Валюта",60),("delivery_term","Срок",50),("delivery_unit","Ед.",80),
+                           ("payment_date","Дата оплаты",90),("delivery_date","Дата поставки",90),
+                           ("paid","Оплачен",60),("received","Получен",60),
+                           ("delivery_address","Адрес доставки",150),("note","Примечание",150)):
+            mark = (" ▼" if sd else " ▲") if _k == sk else ""
+            self.spec_tree.heading(_k, text=_t + mark)
         totals_by_cur = {}
         for spec in specs:
             cur = spec['currency'] or "RUB"
@@ -426,39 +479,26 @@ class PurchaseSpecTab:
             except (TypeError, ValueError):
                 val = 0.0
             totals_by_cur[cur] = totals_by_cur.get(cur, 0.0) + val
-
-        def total_values():
-            if len(totals_by_cur) == 1:
-                cur, val = next(iter(totals_by_cur.items()))
-                desc = f"ИТОГО позиций: {len(specs)}"
-                total_str = round(val, 2)
-                cur_str = cur
-            elif totals_by_cur:
-                desc = (f"ИТОГО позиций: {len(specs)} | " +
-                        "; ".join(f"{c}: {v:,.2f}".replace(",", " ") for c, v in totals_by_cur.items()))
-                total_str = ""
-                cur_str = "смеш."
-            else:
-                desc = "ИТОГО позиций: 0"
-                total_str = ""
-                cur_str = ""
-            return ("", "", "ИТОГО:", desc, total_str, cur_str,
-                    "", "", "", "", "", "", "", "")
-
-        # ЕДИНСТВЕННАЯ строка ИТОГО — СВЕРХУ таблицы
-        self.spec_tree.insert("", 0, values=total_values(), tags=('total_row',))
-
+        if len(totals_by_cur) == 1:
+            cur, val = next(iter(totals_by_cur.items()))
+            desc = f"ИТОГО позиций: {len(specs)}"; total_str = round(val, 2); cur_str = cur
+        elif totals_by_cur:
+            desc = (f"ИТОГО позиций: {len(specs)} | " + "; ".join(f"{c}: {v:,.2f}".replace(",", " ") for c, v in totals_by_cur.items()))
+            total_str = ""; cur_str = "смеш."
+        else:
+            desc = "ИТОГО позиций: 0"; total_str = ""; cur_str = ""
+        self.spec_tree.insert("", 0, values=("", "", "", "ИТОГО:", desc, "", total_str, cur_str,
+                                            "", "", "", "", "", "", "", ""), tags=('total_row',))
         for spec in specs:
             paid_mark = "✓" if spec['fully_paid'] else ""
             received_mark = "✓" if spec['received'] else ""
             self.spec_tree.insert("", tk.END, values=(
-                _payer_of(spec['id']), spec['id'], spec['supplier'] or "", spec['name'] or "",
-                spec['total'] or 0, spec['currency'] or "",
+                spec['invoice_date'] or "", _payer_of(spec['id']), spec['id'],
+                spec['supplier'] or "", spec['name'] or "",
+                spec['total_no_vat'] or 0, spec['total'] or 0, spec['currency'] or "",
                 spec['delivery_term'] or 0, spec['delivery_unit'] or "",
                 spec['payment_date'] or "", spec['delivery_date'] or "",
-                paid_mark, received_mark,
-                spec['delivery_address'] or "", spec['note'] or ""
-            ))
+                paid_mark, received_mark, spec['delivery_address'] or "", spec['note'] or ""))
 
     def _is_total_row(self, item_id):
         return 'total_row' in self.spec_tree.item(item_id)['tags']
@@ -470,7 +510,7 @@ class PurchaseSpecTab:
         if self._is_total_row(selected[0]):
             return
         values = self.spec_tree.item(selected[0])['values']
-        self.current_spec_id = values[1]
+        self.current_spec_id = values[2]
         self.app.current_purchase_spec_id = self.current_spec_id
         self.load_purchase_spec_items()
 
@@ -482,8 +522,8 @@ class PurchaseSpecTab:
         if self._is_total_row(selected[0]):
             return
         values = self.spec_tree.item(selected[0])['values']
-        spec_id = values[1]
-        total_amount = values[4]
+        spec_id = values[2]
+        total_amount = values[6]
         try:
             total_amount = float(total_amount)
         except (TypeError, ValueError):
@@ -505,6 +545,7 @@ class PurchaseSpecTab:
         self.load_purchase_spec_items()
 
     def load_purchase_spec_items(self):
+        from dialogs.spec_vat import get_sort
         for item in self.items_tree.get_children():
             self.items_tree.delete(item)
         if not self.current_spec_id:
@@ -513,15 +554,24 @@ class PurchaseSpecTab:
                 self.lbl_total_bottom.config(text="Итого: 0.00 RUB")
             return
         items = self.db_manager.get_purchase_spec_items(self.current_spec_id)
+        _sk, _sd, ik, idd = get_sort(self.db_manager.conn)
+        if ik:
+            items = sorted(items, key=lambda r: self._sort_key(r, ik), reverse=bool(idd))
+        for _k, _t in (("id","ID"),("number","№"),("name","Наименование"),("quantity","Кол-во"),
+                       ("price_no_vat","Цена без НДС"),("price","Цена с НДС"),
+                       ("total_no_vat","Сумма без НДС"),("total","Сумма с НДС"),
+                       ("delivery_term","Срок поставки"),("delivery_unit","Ед.")):
+            mark = (" ▼" if idd else " ▲") if _k == ik else ""
+            self.items_tree.heading(_k, text=_t + mark)
         total = 0
         for idx, item in enumerate(items, start=1):
             item_total = item['total'] or 0
             total += item_total
             self.items_tree.insert("", tk.END, values=(
-                item['id'], idx, item['name'] or "",
-                item['quantity'] or 0, item['price'] or 0,
-                item_total, item['delivery_term'] or "", item['delivery_unit'] or ""
-            ))
+                item['id'], idx, item['name'] or "", item['quantity'] or 0,
+                item['price_no_vat'] or 0, item['price'] or 0,
+                item['total_no_vat'] or 0, item_total,
+                item['delivery_term'] or "", item['delivery_unit'] or ""))
         text = f"Итого: {total:.2f} RUB"
         self.lbl_total.config(text=text)
         if hasattr(self, 'lbl_total_bottom'):
@@ -538,12 +588,12 @@ class PurchaseSpecTab:
         self.entry_item_quantity.delete(0, tk.END)
         self.entry_item_quantity.insert(0, str(values[3]))
         self.entry_item_price.delete(0, tk.END)
-        self.entry_item_price.insert(0, str(values[4]))
+        self.entry_item_price.insert(0, str(values[5]))
         self.entry_item_total.delete(0, tk.END)
-        self.entry_item_total.insert(0, str(values[5]))
+        self.entry_item_total.insert(0, str(values[7]))
         self.entry_item_delivery_term.delete(0, tk.END)
-        self.entry_item_delivery_term.insert(0, str(values[6]))
-        self.combo_item_unit.set(values[7])
+        self.entry_item_delivery_term.insert(0, str(values[8]))
+        self.combo_item_unit.set(values[9])
 
     # ==================================================================
     # CRUD
@@ -1875,6 +1925,10 @@ class PurchaseSpecTab:
             unit = self.clean_text(row[4]) if len(row) > 4 and row[4] else ""
             if total == 0 and quantity > 0 and price > 0:
                 total = quantity * price
+            from dialogs.spec_vat import detect_vat, split_vat
+            _rate, _mode = detect_vat(full_text)
+            _no_vat_t, _with_vat_t = split_vat(total, _rate, _mode)
+            _no_vat_p = round(_no_vat_t / quantity, 2) if quantity else 0
 
             # === СВЕРКА ЦЕНЫ И СУММЫ ===
             # Если qty*price не сходится с суммой из документа (например, цена
@@ -1889,7 +1943,8 @@ class PurchaseSpecTab:
             if not name or quantity == 0:
                 continue
             item_data = {
-                'name': name, 'quantity': quantity, 'price': price, 'total': total,
+                'name': name, 'quantity': quantity, 'price': _with_vat_t and round(_with_vat_t/quantity,2) or price, 'total': _with_vat_t,
+                'price_no_vat': _no_vat_p, 'total_no_vat': _no_vat_t,
                 'delivery_term': delivery, 'delivery_unit': unit,
             }
             self.db_manager.add_purchase_spec_item(new_spec_id, item_data)

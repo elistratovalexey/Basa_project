@@ -9,14 +9,14 @@ UNITS = ["Календарные дни", "Рабочие дни", "Недели
 IUNITS = ["шт.", "комп.", "уп.", "м.", "кг.", "л."]
 CURS = ["RUB", "USD", "EUR", "CNY", "TRY"]
 
-SPEC_MAP = {"supplier": "supplier", "description": "name", "total": "total",
+SPEC_MAP = {"supplier": "supplier", "description": "name", "total_no_vat": "total_no_vat", "total": "total",
             "currency": "currency", "delivery_term": "delivery_term",
             "delivery_unit": "delivery_unit", "payment_date": "payment_date",
-            "delivery_date": "delivery_date", "paid": "fully_paid",
+            "delivery_date": "delivery_date", "invoice_date": "invoice_date", "paid": "fully_paid",
             "received": "received", "delivery_address": "delivery_address", "note": "note"}
-ITEM_MAP = {"name": "name", "quantity": "quantity", "price": "price", "total": "total",
+ITEM_MAP = {"name": "name", "quantity": "quantity", "price_no_vat": "price_no_vat", "price": "price", "total_no_vat": "total_no_vat", "total": "total",
             "delivery_term": "delivery_term", "delivery_unit": "delivery_unit"}
-NUMS = {"total", "quantity", "price", "delivery_term"}
+NUMS = {"total", "total_no_vat", "quantity", "price", "price_no_vat", "delivery_term"}
 
 
 def ensure(conn):
@@ -192,7 +192,7 @@ def install(tab):
             ed["w"] = ent
         tree.bind("<Double-1>", handler)
 
-    make(tab.spec_tree, "purchase_specifications", SPEC_MAP, 1, tab.load_specs)
+    make(tab.spec_tree, "purchase_specifications", SPEC_MAP, 2, tab.load_specs)
     make(tab.items_tree, "purchase_spec_items", ITEM_MAP, 0, tab.load_purchase_spec_items)
 
     host = None
