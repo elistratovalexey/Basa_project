@@ -50,6 +50,7 @@ def attach(win, args=(), kwargs=None):
             data = dict(a)
             spec_id = a.get("id")
     if db is None:
+        print("[spec_fields] не найден db_manager в аргументах")
         return False
     conn = db.conn
 
@@ -71,6 +72,7 @@ def attach(win, args=(), kwargs=None):
             except Exception:
                 pass
     if btn is None:
+        print("[spec_fields] не найдена кнопка Сохранить")
         return False
     if anchor is None:
         anchor = labels.get("наименование") or labels.get("сумма")
@@ -127,26 +129,54 @@ def attach(win, args=(), kwargs=None):
                 pass
         base = (max(rows) + 1) if rows else 0
 
-    box = ttk.LabelFrame(host, text="Дата счёта · Плательщик · Сумма без НДС (НДС %g%%)" % rate,
-                         padding=6)
-    placed = False
-    if mgr == "grid":
+    title = "Дата счёта · Плательщик · Сумма без НДС (НДС %g%%)" % rate
+    box, placed = None, False
+    # 1) контейнер кнопки «Сохранить» — там уже успешно встаёт «Отправить задачу»
+    try:
+        bhost = btn.master
+        bmgr = btn.winfo_manager() or "pack"
+        box = ttk.LabelFrame(bhost, text=title, padding=6)
+        if bmgr == "grid":
+            gi = btn.grid_info()
+            box.grid(row=int(gi.get("row", 0)) + 1, column=0, columnspan=12,
+                     sticky="ew", pady=(8, 0))
+        else:
+            box.pack(side=tk.BOTTOM, fill="x", pady=(8, 0))
+        placed = True
+        print("[spec_fields] блок размещён в контейнере кнопок (%s)" % bmgr)
+    except Exception as e:
+        print("[spec_fields] контейнер кнопок:", e)
         try:
-            box.grid(row=base, column=0, columnspan=8, sticky="ew", pady=(8, 0))
-            placed = True
+            box.destroy()
         except Exception:
-            placed = False
+            pass
+        box = None
+    # 2) форма
     if not placed:
         try:
-            box.pack(fill="x", padx=10, pady=(8, 0))
+            box = ttk.LabelFrame(host, text=title, padding=6)
+            if mgr == "grid":
+                box.grid(row=base, column=0, columnspan=8, sticky="ew", pady=(8, 0))
+            else:
+                box.pack(fill="x", padx=10, pady=(8, 0))
             placed = True
-        except Exception:
-            placed = False
+            print("[spec_fields] блок размещён в форме (%s)" % mgr)
+        except Exception as e:
+            print("[spec_fields] форма:", e)
+            try:
+                box.destroy()
+            except Exception:
+                pass
+            box = None
+    # 3) окно
     if not placed:
         try:
-            box = ttk.LabelFrame(win, text="Дата счёта · Плательщик · Сумма без НДС", padding=6)
-            box.pack(fill="x", padx=10, pady=(8, 0))
-        except Exception:
+            box = ttk.LabelFrame(win, text=title, padding=6)
+            box.pack(side=tk.BOTTOM, fill="x", padx=10, pady=8)
+            placed = True
+            print("[spec_fields] блок размещён в окне")
+        except Exception as e:
+            print("[spec_fields] окно:", e)
             return False
 
     project = ""
