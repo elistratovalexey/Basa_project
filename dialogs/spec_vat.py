@@ -62,3 +62,21 @@ def set_sort(conn, which, key, desc):
     col = ("sk", "sd") if which == "spec" else ("ik", "id_")
     conn.execute("UPDATE purchase_spec_ui SET %s=?, %s=? WHERE id=1" % col, (key, 1 if desc else 0))
     conn.commit()
+
+
+def vat_rate(conn, default=22.0):
+    """Ставка НДС: из настроек расчёта оснастки, иначе 22%."""
+    try:
+        r = conn.execute("SELECT vat FROM tooling_settings WHERE id=1").fetchone()
+        if r and r[0]:
+            return float(r[0])
+    except Exception:
+        pass
+    return float(default)
+
+
+def num(v):
+    try:
+        return float(str(v or 0).replace(" ", "").replace("\u00a0", "").replace(",", "."))
+    except (TypeError, ValueError):
+        return 0.0

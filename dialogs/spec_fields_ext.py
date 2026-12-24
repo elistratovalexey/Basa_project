@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Дополнительные поля карточки счёта: Дата счёта и Плательщик."""
+"""Дополнительные поля карточки счёта: Дата счёта, Плательщик, Сумма без НДС."""
 import tkinter as tk
 from tkinter import ttk
 
@@ -17,6 +17,17 @@ def _norm(v):
         except ValueError:
             pass
     return t
+
+
+def _n(v):
+    try:
+        return float(str(v or 0).replace(" ", "").replace("\u00a0", "").replace(",", "."))
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _fmt(v):
+    return ("%.2f" % v).rstrip("0").rstrip(".") if v else ""
 
 
 def _all(w):
@@ -42,12 +53,12 @@ def attach(win, args=(), kwargs=None):
         return False
     conn = db.conn
 
-    form, btn = None, None
+    btn, e_total = None, None
+    labels = {}
     for w in _all(win):
         if isinstance(w, (ttk.Label, tk.Label)):
             try:
-                if str(w.cget("text")).strip().rstrip(":").strip().lower() == "поставщик":
-                    form = w.master
+                labels[str(w.cget("text")).strip().rstrip(":").strip().lower()] = w
             except Exception:
                 pass
         if isinstance(w, (ttk.Button, tk.Button)):
@@ -56,18 +67,51 @@ def attach(win, args=(), kwargs=None):
                     btn = w
             except Exception:
                 pass
-    if form is None or btn is None:
+    if btn is None:
         return False
 
-    rows = []
-    for c in form.winfo_children():
+    def field_of(name):
+        lw = labels.get(name)
+        if lw is None:
+            return None
+        best = None
+        for c in lw.master.winfo_children():
+            if not isinstance(c, (ttk.Entry, tk.Entry, ttk.Combobox, ttk.Frame)):
+                continue
+            try:
+                gi, gl = c.grid_info(), lw.grid_info()
+                if not gi or not gl:
+                    continue
+                if str(gi.get("row")) == str(gl.get("row")) and int(gi.get("column", 0)) > int(gl.get("column", 0)):
+                    if best is None or int(gi.get("column", 0)) < int(best.grid_info().get("column", 0)):
+                        best = c
+            except Exception:
+                continue
+        if isinstance(best, (ttk.Frame, tk.Frame)):
+            for c in best.winfo_children():
+                if isinstance(c, (ttk.Entry, tk.Entry, ttk.Combobox)):
+                    return c
+        return best
+
+    e_total = field_of("сумма")
+
+    try:
+        from dialogs.spec_vat import vat_rate
+        rate = vat_rate(conn)
+    except Exception:
+        rate = 22.0
+    k = 1 + rate / 100.0
+
+    host = btn.master.master if btn.master is not None else win
+    box = ttk.LabelFrame(host, text="Дата счёта · Плательщик · Сумма без НДС (ставка %g%%)" % rate,
+                         padding=6)
+    try:
+        box.pack(fill="x", padx=10, pady=(0, 6), before=btn.master)
+    except Exception:
         try:
-            gi = c.grid_info()
-            if gi:
-                rows.append(int(gi.get("row", 0)))
+            box.pack(fill="x", padx=10, pady=(0, 6))
         except Exception:
-            pass
-    base = (max(rows) + 1) if rows else 0
+            return False
 
     project = ""
     try:
@@ -86,21 +130,31 @@ def attach(win, args=(), kwargs=None):
         payer_get = lambda c, p, s: ""
         payer_set = lambda c, p, s, v: None
 
-    ttk.Label(form, text="Дата счёта:").grid(row=base, column=0, sticky="w", padx=(0, 5), pady=(6, 0))
+    ttk.Label(box, text="Дата счёта:").grid(row=0, column=0, sticky="w", padx=(0, 5), pady=2)
     try:
         from dialogs.date_entry import DateEntry
-        e_date = DateEntry(form, width=12)
+        e_date = DateEntry(box, width=12)
     except Exception:
-        e_date = ttk.Entry(form, width=14)
-    e_date.delete(0, tk.END)
+        e_date = ttk.Entry(box, width=14)
     _cur = _norm(data.get("invoice_date"))
     if not _cur and not spec_id:
         _cur = __import__("datetime").datetime.now().strftime(DFMT)
+    e_date.delete(0, tk.END)
     e_date.insert(0, _cur)
-    e_date.grid(row=base, column=1, sticky="w", pady=(6, 0))
+    e_date.grid(row=0, column=1, sticky="w", pady=2)
 
-    ttk.Label(form, text="Плательщик:").grid(row=base + 1, column=0, sticky="w", padx=(0, 5), pady=(6, 0))
-    c_pay = ttk.Combobox(form, values=PAYERS, state="readonly", width=26)
+    ttk.Label(box, text="Сумма без НДС:").grid(row=0, column=2, sticky="e", padx=(16, 5))
+    e_novat = ttk.Entry(box, width=16)
+    _nv = _n(data.get("total_no_vat"))
+    if not _nv:
+        _t = _n(data.get("total"))
+        if _t:
+            _nv = round(_t / k, 2)
+    e_novat.insert(0, _fmt(_nv))
+    e_novat.grid(row=0, column=3, sticky="w")
+
+    ttk.Label(box, text="Плательщик:").grid(row=1, column=0, sticky="w", padx=(0, 5), pady=2)
+    c_pay = ttk.Combobox(box, values=PAYERS, state="readonly", width=26)
     cur = ""
     if spec_id:
         try:
@@ -108,7 +162,41 @@ def attach(win, args=(), kwargs=None):
         except Exception:
             cur = ""
     c_pay.set(cur if cur in PAYERS else DEFAULT_PAYER)
-    c_pay.grid(row=base + 1, column=1, columnspan=3, sticky="w", pady=(6, 0))
+    c_pay.grid(row=1, column=1, columnspan=3, sticky="w", pady=2)
+
+    busy = {"on": False}
+
+    def from_total(ev=None):
+        if busy["on"] or e_total is None:
+            return
+        busy["on"] = True
+        try:
+            t = _n(e_total.get())
+            e_novat.delete(0, tk.END)
+            if t:
+                e_novat.insert(0, _fmt(round(t / k, 2)))
+        finally:
+            busy["on"] = False
+
+    def from_novat(ev=None):
+        if busy["on"] or e_total is None:
+            return
+        busy["on"] = True
+        try:
+            nv = _n(e_novat.get())
+            e_total.delete(0, tk.END)
+            if nv:
+                e_total.insert(0, _fmt(round(nv * k, 2)))
+        finally:
+            busy["on"] = False
+
+    if e_total is not None:
+        e_total.bind("<KeyRelease>", from_total, add="+")
+        e_novat.bind("<KeyRelease>", from_novat, add="+")
+        ttk.Button(box, text="← из суммы", width=11, command=from_total).grid(
+            row=0, column=4, padx=(8, 0))
+        ttk.Button(box, text="→ в сумму", width=11, command=from_novat).grid(
+            row=0, column=5, padx=(4, 0))
 
     parent = win.master
     orig = str(btn.cget("command"))
@@ -116,6 +204,7 @@ def attach(win, args=(), kwargs=None):
     def new_save():
         inv = _norm(e_date.get())
         pay = c_pay.get().strip()
+        nv = _n(e_novat.get())
         if orig:
             try:
                 win.tk.call(orig)
@@ -123,8 +212,11 @@ def attach(win, args=(), kwargs=None):
                 print("[spec_fields] save:", e)
                 return
         res = getattr(win, "result", None)
-        if isinstance(res, dict) and inv:
-            res["invoice_date"] = inv
+        if isinstance(res, dict):
+            if inv:
+                res["invoice_date"] = inv
+            if nv:
+                res["total_no_vat"] = nv
         try:
             saved = not win.winfo_exists()
         except Exception:
@@ -132,12 +224,14 @@ def attach(win, args=(), kwargs=None):
         if not saved:
             return
         if spec_id:
-            def _apply(sid=spec_id, val=inv, p=project, pv=pay):
+            def _apply(sid=spec_id, val=inv, p=project, pv=pay, n=nv):
                 try:
                     if val:
                         conn.execute("UPDATE purchase_specifications SET invoice_date=? WHERE id=?",
                                      (val, sid))
-                        print("[spec_fields] дата счёта #%s = %s" % (sid, val))
+                    if n:
+                        conn.execute("UPDATE purchase_specifications SET total_no_vat=? WHERE id=?",
+                                     (n, sid))
                     payer_set(conn, p, sid, pv)
                     conn.commit()
                 except Exception as e:
@@ -158,6 +252,9 @@ def attach(win, args=(), kwargs=None):
                     if inv:
                         conn.execute("UPDATE purchase_specifications SET invoice_date=? WHERE id=?",
                                      (inv, sid))
+                    if nv:
+                        conn.execute("UPDATE purchase_specifications SET total_no_vat=? WHERE id=?",
+                                     (nv, sid))
                     pr = conn.execute("SELECT name FROM projects WHERE id=?", (pid,)).fetchone()
                     payer_set(conn, pr[0] if pr else "", sid, pay)
                     conn.commit()

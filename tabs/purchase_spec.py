@@ -68,6 +68,78 @@ except ImportError:
 
 class PurchaseSpecTab:
     # ================= ВЛОЖЕНИЯ СЧЁТА / ПОЗИЦИИ =================
+
+    def recalc_vat_prices(self):
+        """Заполняет нулевые цены и суммы: без НДС <-> с НДС (только пустые/нулевые)."""
+        from dialogs.spec_vat import ensure as _ensure, vat_rate, num as _n
+        _ensure(self.db_manager.conn)
+        if not self.app.current_project:
+            messagebox.showwarning("Внимание", "Выберите проект!")
+            return
+        pid = self.db_manager.get_project_id(self.app.current_project)
+        if not pid:
+            messagebox.showwarning("Внимание", "Проект не найден!")
+            return
+        try:
+            rate = float(str(self.e_vat_rate.get()).replace(",", "."))
+        except (AttributeError, TypeError, ValueError):
+            rate = vat_rate(self.db_manager.conn)
+        if rate < 0:
+            rate = 0.0
+        k = 1 + rate / 100.0
+        conn = self.db_manager.conn
+        n_sp = n_it = 0
+        specs = [dict(r) for r in conn.execute(
+            "SELECT * FROM purchase_specifications WHERE project_id=?", (pid,))]
+        for sp in specs:
+            t, tn = _n(sp.get("total")), _n(sp.get("total_no_vat"))
+            upd = {}
+            if tn <= 0 and t > 0:
+                upd["total_no_vat"] = round(t / k, 2)
+            elif t <= 0 and tn > 0:
+                upd["total"] = round(tn * k, 2)
+            if upd:
+                conn.execute("UPDATE purchase_specifications SET %s WHERE id=?" %
+                             ",".join(c + "=?" for c in upd), list(upd.values()) + [sp["id"]])
+                n_sp += 1
+            items = [dict(r) for r in conn.execute(
+                "SELECT * FROM purchase_spec_items WHERE spec_id=?", (sp["id"],))]
+            for it in items:
+                q = _n(it.get("quantity"))
+                p, pn = _n(it.get("price")), _n(it.get("price_no_vat"))
+                t2, tn2 = _n(it.get("total")), _n(it.get("total_no_vat"))
+                u = {}
+                if pn <= 0 and p > 0:
+                    u["price_no_vat"] = round(p / k, 2)
+                elif p <= 0 and pn > 0:
+                    u["price"] = round(pn * k, 2)
+                if tn2 <= 0 and t2 > 0:
+                    u["total_no_vat"] = round(t2 / k, 2)
+                elif t2 <= 0 and tn2 > 0:
+                    u["total"] = round(tn2 * k, 2)
+                if _n(u.get("total", t2)) <= 0 and q > 0:
+                    pp = _n(u.get("price", p))
+                    if pp > 0:
+                        u["total"] = round(q * pp, 2)
+                if _n(u.get("total_no_vat", tn2)) <= 0 and q > 0:
+                    ppn = _n(u.get("price_no_vat", pn))
+                    if ppn > 0:
+                        u["total_no_vat"] = round(q * ppn, 2)
+                if u:
+                    conn.execute("UPDATE purchase_spec_items SET %s WHERE id=?" %
+                                 ",".join(c + "=?" for c in u), list(u.values()) + [it["id"]])
+                    n_it += 1
+        conn.commit()
+        self.load_specs()
+        self.load_purchase_spec_items()
+        messagebox.showinfo("Расчёт цен",
+                            "Ставка НДС: %g%%\n\nОбновлено счетов: %d\nОбновлено позиций: %d\n\n"
+                            "Заполнены только нулевые значения." % (rate, n_sp, n_it))
+        try:
+            self.app.log_action("ЗАКУПКИ РОССИЯ: пересчёт цен НДС %g%% (счетов %d, позиций %d)"
+                                % (rate, n_sp, n_it))
+        except Exception:
+            pass
     def _files_context(self):
         """Определяет, что выделено: счёт поставщика или его позиция."""
         from tkinter import ttk as _ttk
@@ -245,6 +317,15 @@ class PurchaseSpecTab:
         ttk.Button(btn_frame, text="📎 Все файлы счетов", command=self.open_spec_files_all).pack(side=tk.LEFT, padx=5)
         ttk.Button(btn_frame, text="Импорт из файла", command=self.import_spec_from_file).pack(side=tk.LEFT, padx=5)
         ttk.Button(btn_frame, text="База доставок", command=self.open_delivery_addresses).pack(side=tk.LEFT, padx=5)
+        ttk.Button(btn_frame, text="Рассчитать цены", command=self.recalc_vat_prices).pack(side=tk.LEFT, padx=5)
+        ttk.Label(btn_frame, text="НДС %:").pack(side=tk.LEFT, padx=(6, 2))
+        self.e_vat_rate = ttk.Entry(btn_frame, width=5)
+        self.e_vat_rate.pack(side=tk.LEFT)
+        try:
+            from dialogs.spec_vat import vat_rate as _vr
+            self.e_vat_rate.insert(0, ("%g" % _vr(self.db_manager.conn)))
+        except Exception:
+            self.e_vat_rate.insert(0, "22")
         ttk.Button(btn_frame, text="Справочник номенклатуры", command=self.open_nomenclature).pack(side=tk.RIGHT, padx=5)
         ttk.Button(btn_frame, text="Справочник поставщиков", command=self.open_suppliers).pack(side=tk.RIGHT, padx=5)
 
