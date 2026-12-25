@@ -789,6 +789,41 @@ class SourcePicker(tk.Toplevel):
 
 # ======================= главное окно =======================
 class AmisDialog(tk.Toplevel):
+
+    def open_files(self, tid=None, parent=None):
+        """Файлы рейса: добавление, просмотр, удаление."""
+        rid = tid if tid is not None else getattr(self, "_tid", None)
+        host = parent or self
+        if rid is None:
+            messagebox.showwarning("Внимание", "Выберите рейс в таблице", parent=host)
+            return
+        try:
+            from dialogs.item_files_dialog import ItemFilesDialog
+        except ImportError as e:
+            messagebox.showerror("Файлы", "Модуль вложений недоступен:\n%s" % e, parent=host)
+            return
+        t = {}
+        try:
+            t = self.trip(rid) or {}
+        except Exception:
+            pass
+        title = "Рейс №%s · %s" % (rid, pdate(t.get("trip_date")))
+        proj = t.get("project_name") or getattr(self, "project", "") or ""
+        try:
+            ItemFilesDialog(host, self.db, "amis_trip", rid, title=title, project_name=proj)
+        except Exception as e:
+            messagebox.showerror("Файлы", str(e), parent=host)
+            return
+        try:
+            self.reload()
+        except Exception:
+            pass
+
+    def files_of(self, rid):
+        try:
+            return self.db.files_count("amis_trip", rid)
+        except Exception:
+            return 0
     def __init__(self, parent, db, project="", app=None):
         super().__init__(parent)
         self.db, self.conn, self.project, self.app = db, db.conn, project or "", app
@@ -959,9 +994,9 @@ class AmisDialog(tk.Toplevel):
         self.sum.config(text='позиций: %d · количество: %s' % (len(rs), fmt(tq)))
         t = self.trip(self._tid) if self._tid else None
         if t:
-            self.detail.config(text="Код %s · %s · проект: %s · привёз %s · получил %s" % (
+            self.detail.config(text="Код %s · %s · проект: %s · привёз %s · получил %s · файлов: %d" % (
                 t["id"], pdate(t["trip_date"]), t.get("project_name") or "не указан",
-                t["brought_by"] or "—", t["received_by"] or "—"))
+                t["brought_by"] or "—", t["received_by"] or "—", self.files_of(t["id"])))
         else:
             self.detail.config(text="")
 
@@ -1440,6 +1475,7 @@ class AmisDialog(tk.Toplevel):
         b = ttk.Frame(win, padding=(10, 0, 10, 10)); b.pack(fill="x")
         ttk.Button(b, text="Сохранить", command=save).pack(side=tk.LEFT, padx=4)
         ttk.Button(b, text="Распечатать", command=lambda: (save(), self.print_trip())).pack(side=tk.LEFT, padx=4)
+        ttk.Button(b, text="Файл", command=lambda: self.open_files(parent=win)).pack(side=tk.LEFT, padx=3)
         ttk.Button(b, text="Отмена", command=win.destroy).pack(side=tk.LEFT, padx=4)
         win.bind("<Escape>", lambda e: win.destroy()); win.grab_set()
 
