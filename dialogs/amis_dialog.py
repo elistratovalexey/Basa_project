@@ -851,7 +851,7 @@ class AmisDialog(tk.Toplevel):
 
         bar = ttk.Frame(self, padding=(10, 8)); bar.pack(fill="x")
         for t, c in (("Добавить рейс", self.add_trip), ("Редактировать", self.edit_trip),
-                     ("Распечатать", self.print_trip), ("Дублировать", self.dup_trip),
+                     ("Распечатать", self.print_trip), ("Файл", self.open_files), ("Дублировать", self.dup_trip),
                      ("Удалить рейс", self.del_trip),
                      ("Из Закупок Россия / Заказов", self.from_source),
                      ("Добавить позицию", self.add_item), ("Удалить позицию", self.del_item),
@@ -1477,6 +1477,12 @@ class AmisDialog(tk.Toplevel):
         ttk.Button(b, text="Распечатать", command=lambda: (save(), self.print_trip())).pack(side=tk.LEFT, padx=4)
         ttk.Button(b, text="Файл", command=lambda: self.open_files(parent=win)).pack(side=tk.LEFT, padx=3)
         ttk.Button(b, text="Отмена", command=win.destroy).pack(side=tk.LEFT, padx=4)
+        try:
+            from dialogs.files_preview import attach_preview as _ap
+            _ap(win, self.db, "amis_trip", self._tid,
+                project=getattr(self, "project", "") or "")
+        except Exception as _e:
+            print("[preview]", _e)
         win.bind("<Escape>", lambda e: win.destroy()); win.grab_set()
 
     def print_trip(self):
