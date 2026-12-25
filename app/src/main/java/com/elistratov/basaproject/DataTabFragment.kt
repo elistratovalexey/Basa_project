@@ -146,6 +146,7 @@ class DataTabFragment : Fragment() {
             }
             tab == "nomenclature" -> DirsHelper.nomenclature(requireContext(), q)
             tab == "directories" -> DirsHelper.directories(requireContext(), q)
+            NewModulesHelper.handles(tab) -> NewModulesHelper.records(requireContext(), tab, proj, q)
             !db.isDatabaseReady() -> listOf(DatabaseHelper.TabRecord("База не загружена", "Нажмите ⚙️, настройте облако Mail.ru и нажмите «Синхронизировать» на главном экране."))
             tab == "plan_fact" -> {
                 val extra = mutableListOf<DatabaseHelper.TabRecord>()
