@@ -1268,7 +1268,8 @@ class DatabaseManager:
                          ("cost_weight", "REAL DEFAULT 0"),
                          ("notify_days", "INTEGER DEFAULT 3"),
                          ("baseline_start", "TEXT DEFAULT ''"),
-                         ("baseline_end", "TEXT DEFAULT ''")):
+                         ("baseline_end", "TEXT DEFAULT ''"),
+                         ("updated_at", "TEXT DEFAULT ''")):  # PM_STEP1
             if col not in cols:
                 c.execute(f"ALTER TABLE plan_fact ADD COLUMN {col} {typ}")
         c.execute('''CREATE TABLE IF NOT EXISTS delay_reasons (
@@ -3254,9 +3255,9 @@ class DatabaseManager:
         d["end_plan"] = d["end_plan"] or self.pf_end_plan(d["start_plan"], d["duration_qty"], d["duration_unit"])
         if d["start_plan"] and not data.get("baseline_start"):
             self.conn.execute("SELECT 1")  # baseline задаётся ниже после вставки
-        cols = ("project_id", "number") + self.PF_FIELDS + ("baseline_start", "baseline_end")
+        cols = ("project_id", "number") + self.PF_FIELDS + ("baseline_start", "baseline_end", "updated_at")
         vals = [project_id, data.get("number", 1)] + [d[k] for k in self.PF_FIELDS] + \
-               [d["start_plan"], d["end_plan"]]
+               [d["start_plan"], d["end_plan"], datetime.now().isoformat(timespec="seconds")]
         ph = ",".join("?" for _ in cols)
         cur = self.conn.execute(f"INSERT INTO plan_fact ({','.join(cols)}) VALUES ({ph})", vals)
         self.conn.commit()
@@ -3284,15 +3285,20 @@ class DatabaseManager:
             d["start_plan"], d["duration_qty"], d["duration_unit"])
         if "end_plan" in keys and str(cur["end_plan"] or "") != str(d["end_plan"] or ""):
             changes["end_plan"] = (cur["end_plan"], d["end_plan"])
-        sets = ",".join(f"{k}=?" for k in self.PF_FIELDS)
+        sets = ",".join(f"{k}=?" for k in self.PF_FIELDS) + ",updated_at=?"
         self.conn.execute(f"UPDATE plan_fact SET {sets} WHERE project_id=? AND number=?",
-                          [d[k] for k in self.PF_FIELDS] + [project_id, number])
+                          [d[k] for k in self.PF_FIELDS] + [datetime.now().isoformat(timespec="seconds"), project_id, number])
         self.conn.commit()
         self._pf_audit_write(project_id, cur["id"], number, changes)
 
     def delete_plan_fact(self, project_id, number):
         c = self.conn.cursor()
         c.execute("DELETE FROM plan_fact WHERE project_id=? AND number=?", (project_id, number))
+        try:  # PM_STEP1: удаление не должно «воскресать» при слиянии
+            from cloud_sync import mark_deleted
+            mark_deleted(self.conn, "plan_fact", {"project_id": project_id, "number": number})
+        except Exception as e:
+            print("[pm] tombstone:", e)
         self.conn.commit()
 
     # === Сквозной поиск (Ctrl+K) ===
