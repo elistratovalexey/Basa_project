@@ -105,7 +105,7 @@ class MainActivity : AppCompatActivity() {
             "Справочники транспорта" to "transport_dirs",
             "Оснастка" to "tooling",
             "ЗРС" to "zrs",
-            "АМИС" to "amis",
+            "ОТВЕЗ в АМИС" to "amis",
             "Оплаты" to "payments",
             "Счета · НДС" to "spec_vat",
             "Водители и груз" to "drivers",
