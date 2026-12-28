@@ -5,6 +5,7 @@
 сжатие gzip, загрузка по WebDAV. Перед загрузкой — проверка ETag, скачивание
 чужой версии и трёхстороннее слияние по строкам.
 """
+import re
 import base64
 import gzip
 import hashlib
@@ -408,6 +409,8 @@ KEY_COLUMNS = {
     "work_types": ["name"],
     "work_statuses": ["name"],
     "plan_fact": ["project_id", "number"],
+    "pm_fields": ["entity", "key"],            # PM_STEP3
+    "pm_schema_version": ["version"],
     "sync_tombstones": ["tbl", "row_key"],
     "sync_log": ["id"],
 }
@@ -476,6 +479,26 @@ def _ts_of(row):
     return ""
 
 
+
+def schema_union_ops(local_path, remote_path):  # PM_STEP3
+    if not local_path or not os.path.exists(local_path) or not os.path.exists(remote_path):
+        return []
+    lc = sqlite3.connect(local_path); rc = sqlite3.connect(remote_path)
+    ops = []
+    try:
+        ltables = {r[0] for r in lc.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        for (tbl,) in rc.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall():
+            if tbl in SKIP_TABLES or tbl not in ltables: continue
+            if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", tbl): continue
+            have = {r[1] for r in lc.execute(f'PRAGMA table_info("{tbl}")')}
+            for r in rc.execute(f'PRAGMA table_info("{tbl}")'):
+                name, typ = r[1], (r[2] or "TEXT")
+                if name not in have and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name):
+                    ops.append({"op": "add_column", "table": tbl, "cols": [], "column": name, "type": typ})
+    finally:
+        lc.close(); rc.close()
+    return ops
+
 def compute_merge(local_conn, remote_conn, base_conn):
     """Трёхстороннее сравнение → (ops, conflicts)."""
     ops, conflicts = [], []
@@ -532,6 +555,15 @@ def apply_ops(conn, ops):
     with conn:
         for o in ops:
             tbl, cols = o["table"], o["cols"]
+            if o["op"] == "add_column":  # PM_STEP3
+                col = o.get("column", "")
+                if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", col) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", tbl):
+                    have = {r[1] for r in conn.execute(f'PRAGMA table_info("{tbl}")')}
+                    if have and col not in have:
+                        typ = (o.get("type") or "TEXT").upper()
+                        if typ not in ("TEXT", "INTEGER", "REAL", "NUMERIC", "BLOB"): typ = "TEXT"
+                        conn.execute(f'ALTER TABLE "{tbl}" ADD COLUMN "{col}" {typ} DEFAULT ""')
+                continue
             if o["op"] == "upsert":
                 ph = ", ".join("?" for _ in cols)
                 conn.execute(f"INSERT OR REPLACE INTO {tbl} ({', '.join(cols)}) VALUES ({ph})",
@@ -656,7 +688,8 @@ class SyncManager:
                     lc = sqlite3.connect(self.snap_local)
                     lc.row_factory = sqlite3.Row
                     ops, conflicts = compute_merge(lc, rc, bc)
-                    result["ops"], result["conflicts"] = ops, conflicts
+                    result["ops"] = schema_union_ops(self.snap_local, self.snap_remote) + ops  # PM_STEP3
+                    result["conflicts"] = conflicts
                 finally:
                     for conn in (lc, bc, rc):
                         if conn is not None:

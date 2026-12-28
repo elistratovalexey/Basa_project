@@ -294,6 +294,19 @@ class PlanFactTab(BaseTab):
                  ("prog", "%", 42), ("forecast", "Прогноз", 85), ("slack", "Резерв", 58),
                  ("depends", "Зависит от", 115), ("base", "Сдвиг базы", 78),
                  ("lock", "🔒", 38), ("cost", "Стоимость ₽", 95), ("remind", "Напоминание", 95)]
+        # PM_STEP5: колонки из реестра (в конец — индексы старых не сдвигаются)
+        self._pm_fields = []
+        try:
+            self._pm_fields = self.db_manager.get_pm_fields("plan_fact")
+        except Exception:
+            self._pm_fields = []
+        self._PF_EDIT_COLS = dict(self._PF_EDIT_COLS)
+        for _f in self._pm_fields:
+            cols = cols + (_f["key"],)
+            heads.append((_f["key"], _f["label"], int(_f.get("width") or 110)))
+            self._PF_EDIT_COLS[len(cols) - 1] = (_f["key"], {"date": "date", "int": "int",
+                                                 "float": "float", "bool": "int",
+                                                 "list": "pm_list"}.get(_f["type"], "text"))
         for c, t, w in heads:
             self.tree.heading(c, text=t)
             self.tree.column(c, width=w,
@@ -464,7 +477,8 @@ class PlanFactTab(BaseTab):
                 mm.get("base_shift") if mm.get("base_shift") is not None else "",
                 "🔒" if r.get("is_blocked") else "",
                 f'{_num(r.get("cost_weight")):,.0f}'.replace(",", " ") if _num(r.get("cost_weight")) else "",
-                r.get("remind_date") or ""))
+                r.get("remind_date") or "",
+                *[self._pm_cell(r, _f) for _f in getattr(self, "_pm_fields", [])]))
             iids[r["id"]] = iid
             self._row_num[iid] = r["number"]
 
@@ -488,6 +502,14 @@ class PlanFactTab(BaseTab):
             self.tree.item(iid, open=True)
 
     # ==================================================================
+    def _pm_cell(self, row, f):  # PM_STEP5
+        v = row.get(f["key"])
+        if v is None: return ""
+        if f["type"] == "bool":
+            return "да" if str(v).strip() not in ("", "0", "False") else ""
+        if f["type"] == "float": return f"{_num(v):g}"
+        return str(v)
+
     def on_select(self, event=None):
         sel = self.tree.selection()
         if not sel or sel[0] not in self._row_num:
@@ -971,7 +993,14 @@ class PlanFactTab(BaseTab):
         self._pf_inline_begin(row, col, idx)
         return "break"
 
-    def _pf_editor_values(self, kind):
+    def _pf_editor_values(self, kind, field=None):
+        if kind == "pm_list":  # PM_STEP5
+            import json as _json
+            f = next((x for x in getattr(self, "_pm_fields", []) if x["key"] == field), None)
+            try:
+                return [""] + [str(x) for x in _json.loads((f or {}).get("options") or "[]")]
+            except Exception:
+                return [""]
         if kind == "workname":
             return sorted(self._work_names.keys())
         if kind == "worktype":
@@ -1014,7 +1043,7 @@ class PlanFactTab(BaseTab):
         field, kind = spec
         values = list(tree.item(row)["values"])
         old = values[idx] if idx < len(values) else ""
-        combo_kinds = ("workname", "worktype", "workstatus", "responsible", "subproject")
+        combo_kinds = ("workname", "worktype", "workstatus", "responsible", "subproject", "pm_list")
 
         if kind == "duration":
             frame = ttk.Frame(tree)
@@ -1064,7 +1093,7 @@ class PlanFactTab(BaseTab):
             getter = lambda: ed.get().strip()
             new_sig = lambda v: str(v)
         elif kind in combo_kinds:
-            ed = ttk.Combobox(tree, values=self._pf_editor_values(kind),
+            ed = ttk.Combobox(tree, values=self._pf_editor_values(kind, field),
                               state="normal" if kind == "workname" else "readonly")
             ed.set(old)
             ed.place(x=x, y=y, width=max(w, 170), height=h)
