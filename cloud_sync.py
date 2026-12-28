@@ -499,6 +499,12 @@ def schema_union_ops(local_path, remote_path):  # PM_STEP3
         lc.close(); rc.close()
     return ops
 
+def _eq(a, b, cs):  # PM_STEP9: сравнение по доступным колонкам
+    if a is None or b is None:
+        return a is None and b is None
+    return all(_norm(a.get(c)) == _norm(b.get(c)) for c in cs)
+
+
 def compute_merge(local_conn, remote_conn, base_conn):
     """Трёхстороннее сравнение → (ops, conflicts)."""
     ops, conflicts = [], []
@@ -512,11 +518,18 @@ def compute_merge(local_conn, remote_conn, base_conn):
             continue
         L = _read_table(local_conn, tbl, cols, keys)
         R = _read_table(remote_conn, tbl, cols, keys)
-        B = _read_table(base_conn, tbl, cols, keys) if (base_conn is not None and tbl in base_tables) else {}
+        if base_conn is not None and tbl in base_tables:
+            _bc = set(_cols(base_conn, tbl))
+            cmp_cols = [c for c in cols if c in _bc]
+            _bcs = list(dict.fromkeys(keys + cmp_cols))
+            B = _read_table(base_conn, tbl, _bcs, keys) if _bcs else {}
+        else:
+            B = {}
+            cmp_cols = cols
 
         for k in sorted(set(L) | set(R), key=lambda x: tuple(map(str, x))):
             l, r, b = L.get(k), R.get(k), B.get(k)
-            if l is not None and r is not None and l == r:
+            if l is not None and r is not None and _eq(l, r, cols):
                 continue
             if b is None:
                 if l is None:
@@ -531,16 +544,16 @@ def compute_merge(local_conn, remote_conn, base_conn):
                     ops.append({"op": "upsert", "table": tbl, "cols": cols,
                                 "values": [pick[c] for c in cols]})
                 continue
-            if l == b and r != b:
+            if _eq(l, b, cmp_cols) and not _eq(r, b, cmp_cols):
                 if r is None:
                     ops.append({"op": "delete", "table": tbl, "cols": cols,
                                 "keys": keys, "key_values": list(k)})
                 else:
                     ops.append({"op": "upsert", "table": tbl, "cols": cols,
                                 "values": [r[c] for c in cols]})
-            elif r == b and l != b:
+            elif _eq(r, b, cmp_cols) and not _eq(l, b, cmp_cols):
                 continue
-            elif l != r:
+            elif not _eq(l, r, cols):
                 conflicts.append({"table": tbl, "key": k, "local": l, "remote": r})
                 pick = r if _ts_of(r) > _ts_of(l) else l
                 ops.append({"op": "upsert", "table": tbl, "cols": cols,
