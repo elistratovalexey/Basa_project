@@ -808,6 +808,13 @@ class DatabaseManager:
         self._ensure_fully_paid_triggers()   # после создания всех таблиц
         self._ensure_bom_tables()
         self._ensure_extra_tables()
+        try:
+            from db_migrations import ensure_columns
+            _added = ensure_columns(self.conn)
+            if _added:
+                print("[migrations] добавлены колонки:", ", ".join(_added))
+        except Exception as _e:
+            print("[migrations]", _e)
 
         # ================= Переписка (IMAP) =================
     def _ensure_mail_tables(self):
