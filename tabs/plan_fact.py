@@ -307,6 +307,7 @@ class PlanFactTab(BaseTab):
             self._PF_EDIT_COLS[len(cols) - 1] = (_f["key"], {"date": "date", "int": "int",
                                                  "float": "float", "bool": "int",
                                                  "list": "pm_list"}.get(_f["type"], "text"))
+        self.tree.configure(columns=cols)  # PM_STEP5fix
         for c, t, w in heads:
             self.tree.heading(c, text=t)
             self.tree.column(c, width=w,
