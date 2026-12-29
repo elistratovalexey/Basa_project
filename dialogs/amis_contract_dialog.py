@@ -411,21 +411,184 @@ class AmisContractDialog(tk.Toplevel):
     def _cost_tab(self, f, sh, nm):
         d = K.sheet_data(sh)
         t = K.sheet_total(d, nm)
+        body = ttk.Frame(f)
+        body.pack(fill="both", expand=True)
+        left = ttk.Frame(body)
+        left.pack(side=tk.LEFT, fill="both", expand=True)
+        right = ttk.Frame(body)
+        right.pack(side=tk.RIGHT, fill="y", padx=(8, 0))
         rows = [(n, q, K.money(p), K.money(v)) for n, q, p, v in t["rows"]]
         if t["staff"]:
             rows.append(("Расходы на персонал", 1, K.money(t["staff"]), K.money(t["staff"])))
         if t["trip"]:
             rows.append(("Командировки", 1, K.money(t["trip"]), K.money(t["trip"])))
         rows.append(("Непредвиденные %g%%" % t["pct"], 1, K.money(t["unforeseen"]), K.money(t["unforeseen"])))
-        tv = self._grid(f, [("name", "Наименование", 460), ("qty", "Кол-во", 90),
-                            ("price", "Цена б/НДС", 160), ("sum", "Сумма", 170)],
+        tv = self._grid(left, [("name", "Наименование", 330), ("qty", "Кол-во", 70),
+                               ("price", "Цена б/НДС", 130), ("sum", "Сумма", 140)],
                         rows, ("ИТОГО", "", "", K.money(t["total"])))
-        bar = ttk.Frame(f); bar.pack(side=tk.BOTTOM, fill="x")
+        bar = ttk.Frame(left); bar.pack(side=tk.BOTTOM, fill="x")
         ttk.Button(bar, text="Добавить строку", command=lambda: self._edit_cost(sh, None)).pack(side=tk.LEFT, padx=3)
         ttk.Button(bar, text="Изменить", command=lambda: self._edit_cost(sh, tv)).pack(side=tk.LEFT, padx=3)
         ttk.Button(bar, text="Удалить", command=lambda: self._del_row(sh, tv, "rows")).pack(side=tk.LEFT, padx=3)
-        ttk.Button(bar, text="Персонал", command=lambda: self._staff(sh, nm)).pack(side=tk.LEFT, padx=8)
-        ttk.Button(bar, text="Командировка", command=lambda: self._trip(sh, nm)).pack(side=tk.LEFT, padx=3)
+        self._staff_panel(right, sh, nm)
+        self._trip_panel(right, sh, nm, t)
+
+    def _staff_panel(self, parent, sh, nm):
+        box = ttk.LabelFrame(parent, text="Персонал", padding=6)
+        box.pack(fill="x", pady=(0, 6))
+        d = K.sheet_data(sh)
+        staff = d.get("staff") or []
+        if not staff:
+            staff = [{"role": "Слесарь", "count": 0, "days": 0,
+                      "rate": K.day_rate("Слесарь", nm)}]
+        roles = [s.get("role") or "Слесарь" for s in staff]
+        cols = [("r%d" % i, r, 84) for i, r in enumerate(roles)]
+        tv = ttk.Treeview(box, columns=[c[0] for c in cols], show="headings", height=4)
+        for k, lab, w in cols:
+            tv.heading(k, text=lab)
+            tv.column(k, width=w, anchor="e")
+        cnt = [K.num(s.get("count")) for s in staff]
+        days = [K.num(s.get("days")) for s in staff]
+        rate = [K.num(s.get("rate")) or K.day_rate(r, nm) for r, s in zip(roles, staff)]
+        sal = [c * dd * rr for c, dd, rr in zip(cnt, days, rate)]
+        fmt = lambda v: ("%g" % v)
+        tv.insert("", tk.END, iid="cnt", values=[fmt(v) for v in cnt])
+        tv.insert("", tk.END, iid="days", values=[fmt(v) for v in days])
+        tv.insert("", tk.END, iid="sal", values=[K.money(v) for v in sal])
+        tv.insert("", tk.END, iid="rate", values=[K.money(v) for v in rate])
+        tv.pack(fill="x")
+        ttk.Label(box, text="строки: кол-во · дней · ЗП · ₽/сутки (правки: 1,2,4)",
+                  foreground="#666").pack(anchor="w", pady=(2, 0))
+        tot = ttk.Label(box, text="Итого: %s" % K.money(sum(sal)),
+                        font=("Arial", 10, "bold"), foreground="#b8860b")
+        tot.pack(anchor="w", pady=(2, 4))
+        b = ttk.Frame(box); b.pack(fill="x")
+
+        def save_staff():
+            out = []
+            for i, r in enumerate(roles):
+                out.append({"role": r, "count": cnt[i], "days": days[i], "rate": rate[i]})
+            dd = K.sheet_data(sh)
+            dd["staff"] = out
+            K.save_sheet(self.conn, sh["id"], dd)
+            self.reload()
+
+        def add_role():
+            from tkinter import simpledialog as _sd
+            r = _sd.askstring("Роль", "Категория (" + ", ".join(K.ROLES) + "):",
+                              initialvalue="Слесарь", parent=box)
+            if not r:
+                return
+            staff.append({"role": r.strip(), "count": 0, "days": 0,
+                          "rate": K.day_rate(r.strip(), nm)})
+            dd = K.sheet_data(sh); dd["staff"] = staff
+            K.save_sheet(self.conn, sh["id"], dd)
+            self.reload()
+
+        def del_role():
+            if len(staff) <= 1:
+                return
+            staff.pop()
+            dd = K.sheet_data(sh); dd["staff"] = staff
+            K.save_sheet(self.conn, sh["id"], dd)
+            self.reload()
+        ttk.Button(b, text="+ роль", width=8, command=add_role).pack(side=tk.LEFT, padx=2)
+        ttk.Button(b, text="− роль", width=8, command=del_role).pack(side=tk.LEFT, padx=2)
+        state = {"ed": None}
+
+        def kill():
+            if state["ed"] is not None:
+                try:
+                    state["ed"].destroy()
+                except Exception:
+                    pass
+                state["ed"] = None
+
+        def edit(ev):
+            if tv.identify_region(ev.x, ev.y) != "cell":
+                return
+            row = tv.identify_row(ev.y)
+            col = tv.identify_column(ev.x)
+            if row not in ("cnt", "days", "rate") or not col:
+                return
+            i = int(col[1:]) - 1
+            if i >= len(roles):
+                return
+            box_ = tv.bbox(row, col)
+            if not box_:
+                return
+            x, y, w, h = box_
+            kill()
+            arr = {"cnt": cnt, "days": days, "rate": rate}[row]
+            e = ttk.Entry(tv)
+            e.insert(0, "%g" % arr[i])
+            e.select_range(0, tk.END)
+            e.place(x=x, y=y, width=w, height=h)
+            e.focus_set()
+
+            def commit(ev=None):
+                arr[i] = K.num(e.get())
+                kill()
+                save_staff()
+            e.bind("<Return>", commit)
+            e.bind("<FocusOut>", commit)
+            e.bind("<Escape>", lambda ev: kill())
+            state["ed"] = e
+        tv.bind("<Double-1>", edit)
+
+    def _trip_panel(self, parent, sh, nm, t):
+        box = ttk.LabelFrame(parent, text="Командировка", padding=6)
+        box.pack(fill="x")
+        d = K.sheet_data(sh)
+        tr = d.get("trip") or {}
+        fields = [("days", "Кол-во дней", K.num(tr.get("days"))),
+                  ("people", "Кол-во человек", K.num(tr.get("people"))),
+                  ("per_diem", "Командировочные ₽", K.num(tr.get("per_diem"), K.num(nm.get("per_diem")))),
+                  ("hotel", "Гостиница ₽", K.num(tr.get("hotel"), K.num(nm.get("hotel")))),
+                  ("flight", "Перелёт/переезд ₽", K.num(tr.get("flight"), K.num(nm.get("flight")))),
+                  ("taxi", "Такси ₽", K.num(tr.get("taxi"), K.num(nm.get("taxi")))),
+                  ("rate", "ЗП ₽/сутки", K.num(tr.get("rate")) or K.day_rate(tr.get("role") or "Слесарь", nm))]
+        ents = {}
+        r = 0
+        for k, lab, v in fields:
+            ttk.Label(box, text=lab + ":").grid(row=r, column=0, sticky="w", pady=1)
+            e = ttk.Entry(box, width=12)
+            e.insert(0, "%g" % v)
+            e.grid(row=r, column=1, sticky="e", pady=1)
+            ents[k] = e
+            r += 1
+        ttk.Label(box, text="Тип сотрудника:").grid(row=r, column=0, sticky="w", pady=1)
+        cb = ttk.Combobox(box, values=K.ROLES, state="readonly", width=14)
+        cb.set(tr.get("role") or "Слесарь")
+        cb.grid(row=r, column=1, sticky="e", pady=1)
+        r += 1
+        ttk.Label(box, text="Расходы на командировку:").grid(row=r, column=0, sticky="w", pady=(6, 1))
+        l_tr = ttk.Label(box, text=K.money(t.get("trip_travel")), foreground="#0a58ca")
+        l_tr.grid(row=r, column=1, sticky="e"); r += 1
+        ttk.Label(box, text="ЗП:").grid(row=r, column=0, sticky="w", pady=1)
+        l_sal = ttk.Label(box, text=K.money(t.get("trip_salary")), foreground="#0a58ca")
+        l_sal.grid(row=r, column=1, sticky="e"); r += 1
+        ttk.Label(box, text="Итого:").grid(row=r, column=0, sticky="w", pady=1)
+        l_tot = ttk.Label(box, text=K.money(t["trip"]), font=("Arial", 10, "bold"),
+                          foreground="#b8860b")
+        l_tot.grid(row=r, column=1, sticky="e"); r += 1
+
+        def apply(ev=None):
+            dd = K.sheet_data(sh)
+            tt = {"role": cb.get()}
+            for k, _lab, _v in fields:
+                tt[k] = K.num(ents[k].get())
+            dd["trip"] = tt
+            K.save_sheet(self.conn, sh["id"], dd)
+            self.reload()
+
+        def pick_role(ev=None):
+            ents["rate"].delete(0, tk.END)
+            ents["rate"].insert(0, "%g" % K.day_rate(cb.get(), nm))
+        cb.bind("<<ComboboxSelected>>", pick_role)
+        ttk.Button(box, text="Применить и пересчитать", command=apply).grid(
+            row=r, column=0, columnspan=2, pady=(8, 0), sticky="ew")
+        box.grid_columnconfigure(0, weight=1)
 
     def _calc_tab(self, f, res):
         k = 1 + res["vat"]

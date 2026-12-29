@@ -16,6 +16,9 @@ DEF_NORMS = {
     "salary_month": {"Слесарь": 120000, "Токарь": 120000, "Инженер-технолог": 150000,
                      "Электронщик": 150000, "Сваршик": 130000, "Конструктор": 130000},
     "work_days_year": 247, "unforeseen_pct": 40.0, "sales_pct": 60.0, "vat": 22.0,
+    "day_rates": {"Слесарь": 8845, "Токарь": 8845, "Сваршик": 9583,
+                  "Конструктор": 9583, "Инженер-технолог": 11057,
+                  "Электронщик": 11057},
     "norm_day_price": 6581.0, "amis_share": 50.0, "delivery": 400000.0, "orders_coef": 1.8,
     "sell_source": "contract",
 }
@@ -148,6 +151,10 @@ def save_norms(conn, cid, d):
 
 
 def day_rate(role, nm):
+    """Ставка ₽/сутки: явная из норм, иначе из ЗП в месяц."""
+    r = num((nm.get("day_rates") or {}).get(role))
+    if r > 0:
+        return r
     m = num((nm.get("salary_month") or {}).get(role))
     days = num(nm.get("work_days_year"), 247) or 247
     return m * 12.0 / days
@@ -159,7 +166,7 @@ def staff_cost(data, nm):
     for s in data.get("staff") or []:
         role = s.get("role") or "Слесарь"
         cnt, days = num(s.get("count")), num(s.get("days"))
-        r = day_rate(role, nm)
+        r = num(s.get("rate")) or day_rate(role, nm)
         v = cnt * days * r
         total += v
         rows.append((role, cnt, days, r, v))
@@ -177,12 +184,16 @@ def trip_cost(data, nm):
     ho = num(t.get("hotel"), num(nm.get("hotel")))
     fl = num(t.get("flight"), num(nm.get("flight")))
     tx = num(t.get("taxi"), num(nm.get("taxi")))
-    per = pd + ho + tx
-    total = days * people * per + fl * people * 2
+    role = t.get("role") or "Слесарь"
+    rate = num(t.get("rate")) or day_rate(role, nm)
+    trip_sum = days * people * (pd + ho) + people * (tx + fl)
+    salary = days * people * rate
+    total = trip_sum + salary
     return total, [("Командировочные", days, people, pd, days * people * pd),
                    ("Гостиница", days, people, ho, days * people * ho),
-                   ("Такси", days, people, tx, days * people * tx),
-                   ("Перелёт туда-обратно", people, 2, fl, fl * people * 2)]
+                   ("Такси", 1, people, tx, people * tx),
+                   ("Перелёт/переезд", 1, people, fl, people * fl),
+                   ("ЗП (%s)" % role, days, people, rate, salary)]
 
 
 def sheet_total(data, nm):
@@ -196,8 +207,18 @@ def sheet_total(data, nm):
     pct = num(data.get("unforeseen_pct"), num(nm.get("unforeseen_pct"), 40))
     unf = sub * pct / 100.0
     total = sub + unf
+    tt = data.get("trip") or {}
+    days, people = num(tt.get("days")), num(tt.get("people"))
+    role = tt.get("role") or "Слесарь"
+    trate = num(tt.get("rate")) or day_rate(role, nm)
+    tsum = (days * people * (num(tt.get("per_diem"), num(nm.get("per_diem")))
+                             + num(tt.get("hotel"), num(nm.get("hotel"))))
+            + people * (num(tt.get("taxi"), num(nm.get("taxi")))
+                        + num(tt.get("flight"), num(nm.get("flight"))))) if days and people else 0.0
+    tsal = days * people * trate if days and people else 0.0
     return {"rows": rows, "base": base, "staff": st, "staff_rows": srows,
-            "trip": tp, "trip_rows": trows, "unforeseen": unf, "pct": pct, "total": total}
+            "trip": tp, "trip_rows": trows, "trip_travel": tsum, "trip_salary": tsal,
+            "unforeseen": unf, "pct": pct, "total": total}
 
 
 def iterate_sales(S, C, D, p, tol=0.01, max_iter=500):
