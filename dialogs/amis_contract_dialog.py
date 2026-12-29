@@ -1,0 +1,461 @@
+# -*- coding: utf-8 -*-
+"""Договор АМИС: таблица договоров + вкладки листов, галочки расчёта, настройки, Excel."""
+import os
+import tkinter as tk
+from tkinter import ttk, messagebox, filedialog, simpledialog
+
+try:
+    from dialogs.amis_contract_calc import *
+    from dialogs import amis_contract_calc as K
+except ImportError:
+    import amis_contract_calc as K
+    from amis_contract_calc import *
+
+
+class AmisContractDialog(tk.Toplevel):
+    def __init__(self, parent, db, project="", app=None):
+        super().__init__(parent)
+        self.db, self.conn, self.app = db, db.conn, app
+        self.project = project or ""
+        self.title("Договор АМИС")
+        self.geometry("1500x900")
+        self.transient(parent)
+        K.ensure(self.conn)
+        self._cid = None
+        self._sid = None
+        st = ttk.Style(self)
+        st.configure("Ac.Treeview", rowheight=25)
+
+        bar = ttk.Frame(self, padding=(10, 8)); bar.pack(fill="x")
+        for t, c in (("Добавить договор", self.add), ("Удалить", self.delete),
+                     ("Пересчитать", self.reload), ("Курс ЦБ по 1-му платежу", self.fix_rate),
+                     ("Настройки", self.settings), ("Импорт из Excel", self.do_import),
+                     ("Экспорт в Excel", self.do_export)):
+            ttk.Button(bar, text=t, command=c).pack(side=tk.LEFT, padx=3)
+        self.lbl = ttk.Label(bar, text="", foreground="#0a58ca"); self.lbl.pack(side=tk.RIGHT)
+
+        top = ttk.LabelFrame(self, text="Договоры · двойной клик — открыть листы", padding=6)
+        top.pack(fill="x", padx=10, pady=4)
+        cols = ("project", "sell", "cost", "margin", "rate", "date")
+        self.tree = ttk.Treeview(top, columns=cols, show="headings", height=6, style="Ac.Treeview")
+        for c, t, w in (("project", "Проект", 260), ("sell", "Сумма продажи", 170),
+                        ("cost", "Себестоимость", 170), ("margin", "Маржа", 170),
+                        ("rate", "Курс €", 90), ("date", "Дата курса", 110)):
+            self.tree.heading(c, text=t)
+            self.tree.column(c, width=w, anchor="w" if c == "project" else "e")
+        self.tree.pack(fill="x")
+        self.tree.tag_configure("neg", background="#fdecea")
+        self.tree.bind("<<TreeviewSelect>>", self.pick)
+        self.tree.bind("<Double-1>", lambda e: self.pick())
+
+        nb = ttk.LabelFrame(self, text="Листы договора", padding=6)
+        nb.pack(fill="both", expand=True, padx=10, pady=4)
+        sb = ttk.Frame(nb); sb.pack(fill="x")
+        ttk.Button(sb, text="Добавить вкладку", command=self.add_sheet).pack(side=tk.LEFT, padx=3)
+        ttk.Button(sb, text="Удалить вкладку", command=self.del_sheet).pack(side=tk.LEFT, padx=3)
+        self.v_enabled = tk.BooleanVar(value=True)
+        ttk.Checkbutton(sb, text="Включать в расчёт", variable=self.v_enabled,
+                        command=self.toggle).pack(side=tk.LEFT, padx=12)
+        self.sheet_lbl = ttk.Label(sb, text="", foreground="#666"); self.sheet_lbl.pack(side=tk.LEFT)
+        self.notebook = ttk.Notebook(nb); self.notebook.pack(fill="both", expand=True, pady=(6, 0))
+        self.notebook.bind("<<NotebookTabChanged>>", self.tab_changed)
+
+        foot = ttk.Frame(self, padding=(10, 4, 10, 8)); foot.pack(fill="x")
+        self.detail = ttk.Label(foot, text="", foreground="#333", justify="left")
+        self.detail.pack(side=tk.LEFT)
+        ttk.Button(foot, text="Закрыть", command=self.destroy).pack(side=tk.RIGHT)
+        self.bind("<Escape>", lambda e: self.destroy())
+        self.reload()
+        try:
+            self.grab_set()
+        except tk.TclError:
+            pass
+
+    # ---------- договоры ----------
+    def reload(self):
+        for i in self.tree.get_children():
+            self.tree.delete(i)
+        for ct in K.contracts(self.conn):
+            r = K.calc(self.conn, self.db, ct["id"])
+            self.tree.insert("", tk.END, iid=str(ct["id"]), values=(
+                ct["project_name"], K.money(r["sell"]), K.money(r["cost"]), K.money(r["margin"]),
+                "%.4f" % r["rate"], ct.get("rate_date") or ""),
+                tags=("neg",) if r["margin"] < 0 else ())
+        self.lbl.config(text="договоров: %d" % len(self.tree.get_children()))
+        if self._cid and self.tree.exists(str(self._cid)):
+            self.tree.selection_set(str(self._cid))
+        self.build_sheets()
+
+    def pick(self, e=None):
+        s = self.tree.selection()
+        self._cid = int(s[0]) if s else None
+        self.build_sheets()
+
+    def add(self):
+        names = []
+        try:
+            names = [r[0] for r in self.conn.execute("SELECT name FROM projects ORDER BY name")]
+        except Exception:
+            pass
+        p = self.project or (names[0] if names else "")
+        v = simpledialog.askstring("Договор АМИС", "Проект:", initialvalue=p, parent=self)
+        if not v:
+            return
+        self._cid = K.new_contract(self.conn, v.strip())
+        self.reload()
+
+    def delete(self):
+        if not self._cid:
+            return
+        if messagebox.askyesno("Удалить", "Удалить договор и все его листы?", parent=self):
+            self.conn.execute("DELETE FROM amis_contract_sheets WHERE contract_id=?", (self._cid,))
+            self.conn.execute("DELETE FROM amis_contracts WHERE id=?", (self._cid,))
+            self.conn.commit()
+            self._cid = None
+            self.reload()
+
+    def fix_rate(self):
+        if not self._cid:
+            messagebox.showwarning("Внимание", "Выберите договор", parent=self); return
+        ct = dict(self.conn.execute("SELECT * FROM amis_contracts WHERE id=?", (self._cid,)).fetchone())
+        try:
+            d, r = K.fix_rate(self.conn, self.db, self._cid, ct["project_name"])
+        except Exception as e:
+            messagebox.showerror("Курс ЦБ", str(e), parent=self); return
+        messagebox.showinfo("Курс зафиксирован",
+                            "Первый платёж: %s\nКурс EUR: %.4f" % (d, r), parent=self)
+        self.reload()
+
+    # ---------- листы ----------
+    def build_sheets(self):
+        for t in self.notebook.tabs():
+            self.notebook.forget(t)
+        self._frames = []
+        if not self._cid:
+            self.detail.config(text="Выберите договор")
+            return
+        self._sheets = K.sheets(self.conn, self._cid)
+        nm = K.norms(self.conn, self._cid)
+        res = K.calc(self.conn, self.db, self._cid)
+        for sh in self._sheets:
+            f = ttk.Frame(self.notebook, padding=8)
+            title = sh["name"] + ("" if sh["kind"] != "cost" else (" ✓" if sh["enabled"] else " ✗"))
+            self.notebook.add(f, text="  " + title + "  ")
+            self._frames.append((f, sh))
+            if sh["kind"] == "input":
+                self._input_tab(f, sh)
+            elif sh["kind"] == "calc":
+                self._calc_tab(f, res)
+            elif sh["kind"] == "norms":
+                self._norms_tab(f, nm)
+            else:
+                self._cost_tab(f, sh, nm)
+        self.detail.config(text=(
+            "Продажа %s · Себестоимость %s · Доставка %s · Расходы на продажу %g%% = %s\n"
+            "Маржа %s (с НДС %s) · АМИС %s · Вектор %s · итераций %d · точная маржа %s") % (
+            K.money(res["sell"]), K.money(res["cost"]), K.money(res["delivery"]),
+            res["sales_pct"] * 100, K.money(res["sales_cost"]), K.money(res["margin"]),
+            K.money(res["margin_vat"]), K.money(res["amis_margin"]), K.money(res["vector_margin"]),
+            res["it"]["iters"], K.money(res["it"]["exact_margin"])))
+        self.tab_changed()
+
+    def tab_changed(self, e=None):
+        try:
+            i = self.notebook.index(self.notebook.select())
+        except Exception:
+            return
+        if i >= len(self._frames):
+            return
+        sh = self._frames[i][1]
+        self._sid = sh["id"]
+        self.v_enabled.set(bool(sh["enabled"]))
+        self.sheet_lbl.config(text="Лист: %s · тип %s" % (sh["name"], sh["kind"]))
+
+    def toggle(self):
+        if not self._sid:
+            return
+        K.save_sheet(self.conn, self._sid, enabled=self.v_enabled.get())
+        self.reload()
+
+    def add_sheet(self):
+        if not self._cid:
+            return
+        n = simpledialog.askstring("Новая вкладка", "Название листа затрат:", parent=self)
+        if n:
+            K.add_sheet(self.conn, self._cid, n.strip(), "cost", {"rows": [], "staff": [], "trip": {}})
+            self.reload()
+
+    def del_sheet(self):
+        if not self._sid:
+            return
+        if messagebox.askyesno("Удалить", "Удалить вкладку?", parent=self):
+            K.del_sheet(self.conn, self._sid)
+            self._sid = None
+            self.reload()
+
+    def _grid(self, f, cols, rows, total=None):
+        tv = ttk.Treeview(f, columns=[c[0] for c in cols], show="headings", height=14)
+        for k, t, w in cols:
+            tv.heading(k, text=t)
+            tv.column(k, width=w, anchor="w" if k in ("name", "role", "item") else "e")
+        for r in rows:
+            tv.insert("", tk.END, values=r)
+        if total:
+            tv.insert("", tk.END, values=total, tags=("sum",))
+            tv.tag_configure("sum", background="#e8f0fe", font=("Arial", 9, "bold"))
+        vs = ttk.Scrollbar(f, orient=tk.VERTICAL, command=tv.yview)
+        tv.configure(yscroll=vs.set)
+        tv.pack(side=tk.LEFT, fill="both", expand=True)
+        vs.pack(side=tk.RIGHT, fill="y")
+        return tv
+
+    def _input_tab(self, f, sh):
+        d = K.sheet_data(sh)
+        rate = K.num(dict(self.conn.execute("SELECT rate FROM amis_contracts WHERE id=?",
+                                            (self._cid,)).fetchone())[0]) or 87.6
+        rows = []
+        tot = 0.0
+        for r in d.get("rows") or []:
+            q = K.num(r.get("qty"), 1)
+            v = q * (K.num(r.get("price_rub")) + K.num(r.get("price_eur")) * rate)
+            tot += v
+            rows.append((r.get("owner") or "", r.get("name") or "", q,
+                         K.money(r.get("price_rub")), K.money(r.get("price_eur")), K.money(v)))
+        tv = self._grid(f, [("owner", "Чье", 110), ("name", "Необходимое оборудование", 420),
+                            ("qty", "Кол-во", 80), ("pr", "Цена ₽ б/НДС", 140),
+                            ("pe", "Цена € б/НДС", 140), ("sum", "Итого ₽", 160)],
+                        rows, ("", "ИТОГО без НДС", "", "", "", K.money(tot)))
+        bar = ttk.Frame(f); bar.pack(side=tk.BOTTOM, fill="x")
+        ttk.Button(bar, text="Добавить строку", command=lambda: self._edit_input(sh, None)).pack(side=tk.LEFT, padx=3)
+        ttk.Button(bar, text="Изменить", command=lambda: self._edit_input(sh, tv)).pack(side=tk.LEFT, padx=3)
+        ttk.Button(bar, text="Удалить", command=lambda: self._del_row(sh, tv, "rows")).pack(side=tk.LEFT, padx=3)
+
+    def _cost_tab(self, f, sh, nm):
+        d = K.sheet_data(sh)
+        t = K.sheet_total(d, nm)
+        rows = [(n, q, K.money(p), K.money(v)) for n, q, p, v in t["rows"]]
+        if t["staff"]:
+            rows.append(("Расходы на персонал", 1, K.money(t["staff"]), K.money(t["staff"])))
+        if t["trip"]:
+            rows.append(("Командировки", 1, K.money(t["trip"]), K.money(t["trip"])))
+        rows.append(("Непредвиденные %g%%" % t["pct"], 1, K.money(t["unforeseen"]), K.money(t["unforeseen"])))
+        tv = self._grid(f, [("name", "Наименование", 460), ("qty", "Кол-во", 90),
+                            ("price", "Цена б/НДС", 160), ("sum", "Сумма", 170)],
+                        rows, ("ИТОГО", "", "", K.money(t["total"])))
+        bar = ttk.Frame(f); bar.pack(side=tk.BOTTOM, fill="x")
+        ttk.Button(bar, text="Добавить строку", command=lambda: self._edit_cost(sh, None)).pack(side=tk.LEFT, padx=3)
+        ttk.Button(bar, text="Изменить", command=lambda: self._edit_cost(sh, tv)).pack(side=tk.LEFT, padx=3)
+        ttk.Button(bar, text="Удалить", command=lambda: self._del_row(sh, tv, "rows")).pack(side=tk.LEFT, padx=3)
+        ttk.Button(bar, text="Персонал", command=lambda: self._staff(sh, nm)).pack(side=tk.LEFT, padx=8)
+        ttk.Button(bar, text="Командировка", command=lambda: self._trip(sh, nm)).pack(side=tk.LEFT, padx=3)
+
+    def _calc_tab(self, f, res):
+        k = 1 + res["vat"]
+        rows = []
+        for i, (own, name, q, pr, pe, v) in enumerate(res["sell_rows"], 1):
+            rows.append((i, name, q, own, K.money(v), K.money(v * k)))
+        rows.append(("", "Расходы на продажу %g%% от маржи" % (res["sales_pct"] * 100), 1, "Вектор",
+                     K.money(-res["sales_cost"]), K.money(-res["sales_cost"] * k)))
+        rows.append(("", "Доставка", 1, "Вектор", K.money(-res["delivery"]), K.money(-res["delivery"] * k)))
+        rows.append(("", "Себестоимость листов АМИС", "", "", K.money(res["amis_sheets"]), ""))
+        rows.append(("", "Заказы ВЕКТОР × коэф", "", "", K.money(res["proj"]["vector_orders"]), ""))
+        rows.append(("", "Закупки РФ · ВЕКТОР", "", "", K.money(res["proj"]["vector_specs"]), ""))
+        rows.append(("", "Закупки РФ · АМИС", "", "", K.money(res["proj"]["amis_specs"]), ""))
+        self._grid(f, [("n", "№", 50), ("name", "Наименование", 420), ("qty", "Кол-во", 80),
+                       ("own", "Чья с/с", 100), ("bn", "Без НДС", 170), ("sn", "С НДС", 170)],
+                   rows, ("", "ИТОГО маржа", "", "", K.money(res["margin"]), K.money(res["margin_vat"])))
+
+    def _norms_tab(self, f, nm):
+        rows = [(k, str(nm.get(k))) for k in ("city", "per_diem", "hotel", "flight", "taxi",
+                                              "work_days_year", "unforeseen_pct", "sales_pct",
+                                              "vat", "norm_day_price", "amis_share", "delivery",
+                                              "orders_coef")]
+        for role, v in (nm.get("salary_month") or {}).items():
+            rows.append(("ЗП " + role, "%s ₽/мес · %s ₽/сутки" % (K.money(v), K.money(K.day_rate(role, nm)))))
+        self._grid(f, [("name", "Параметр", 320), ("val", "Значение", 420)], rows)
+        bar = ttk.Frame(f); bar.pack(side=tk.BOTTOM, fill="x")
+        ttk.Button(bar, text="Настройки", command=self.settings).pack(side=tk.LEFT, padx=3)
+
+    # ---------- редактирование строк ----------
+    def _row_form(self, title, fields, values, on_ok):
+        w = tk.Toplevel(self); w.title(title); w.geometry("520x%d" % (60 + 34 * len(fields)))
+        w.transient(self)
+        ents = {}
+        for i, (k, lab) in enumerate(fields):
+            ttk.Label(w, text=lab + ":").grid(row=i, column=0, sticky="w", padx=10, pady=4)
+            e = ttk.Entry(w, width=44); e.grid(row=i, column=1, sticky="ew", padx=8)
+            e.insert(0, str(values.get(k, "")))
+            ents[k] = e
+        w.grid_columnconfigure(1, weight=1)
+
+        def ok():
+            on_ok({k: e.get().strip() for k, e in ents.items()})
+            w.destroy()
+            self.reload()
+        ttk.Button(w, text="Сохранить", command=ok).grid(row=len(fields), column=0, columnspan=2, pady=10)
+        w.bind("<Return>", lambda e: ok()); w.bind("<Escape>", lambda e: w.destroy())
+        w.grab_set()
+
+    def _edit_input(self, sh, tv):
+        d = K.sheet_data(sh)
+        rows = d.get("rows") or []
+        idx = None
+        if tv is not None:
+            s = tv.selection()
+            if not s:
+                return
+            idx = tv.index(s[0])
+            if idx >= len(rows):
+                return
+        vals = rows[idx] if idx is not None else {}
+        def ok(v):
+            r = {"owner": v["owner"], "name": v["name"], "qty": K.num(v["qty"], 1),
+                 "price_rub": K.num(v["price_rub"]), "price_eur": K.num(v["price_eur"])}
+            if idx is None:
+                rows.append(r)
+            else:
+                rows[idx] = r
+            d["rows"] = rows
+            K.save_sheet(self.conn, sh["id"], d)
+        self._row_form("Позиция продажи", [("owner", "Чье"), ("name", "Наименование"),
+                                          ("qty", "Кол-во"), ("price_rub", "Цена ₽ б/НДС"),
+                                          ("price_eur", "Цена € б/НДС")], vals, ok)
+
+    def _edit_cost(self, sh, tv):
+        d = K.sheet_data(sh)
+        rows = d.get("rows") or []
+        idx = None
+        if tv is not None:
+            s = tv.selection()
+            if not s:
+                return
+            idx = tv.index(s[0])
+            if idx >= len(rows):
+                messagebox.showinfo("Строка", "Служебную строку правьте через «Персонал»/«Командировка»", parent=self)
+                return
+        vals = rows[idx] if idx is not None else {}
+        def ok(v):
+            r = {"name": v["name"], "qty": K.num(v["qty"], 1), "price": K.num(v["price"])}
+            if idx is None:
+                rows.append(r)
+            else:
+                rows[idx] = r
+            d["rows"] = rows
+            K.save_sheet(self.conn, sh["id"], d)
+        self._row_form("Строка затрат", [("name", "Наименование"), ("qty", "Кол-во"),
+                                        ("price", "Цена ₽ б/НДС")], vals, ok)
+
+    def _del_row(self, sh, tv, key):
+        s = tv.selection()
+        if not s:
+            return
+        d = K.sheet_data(sh)
+        rows = d.get(key) or []
+        i = tv.index(s[0])
+        if i < len(rows):
+            rows.pop(i)
+            d[key] = rows
+            K.save_sheet(self.conn, sh["id"], d)
+            self.reload()
+
+    def _staff(self, sh, nm):
+        d = K.sheet_data(sh)
+        cur = "; ".join("%s:%g:%g" % (s.get("role"), K.num(s.get("count")), K.num(s.get("days")))
+                        for s in d.get("staff") or [])
+        v = simpledialog.askstring("Персонал", "Роль:кол-во:дней через ;\nРоли: " + ", ".join(K.ROLES),
+                                   initialvalue=cur or "Слесарь:1:10", parent=self)
+        if v is None:
+            return
+        staff = []
+        for part in v.split(";"):
+            p = [x.strip() for x in part.split(":")]
+            if len(p) == 3 and p[0]:
+                staff.append({"role": p[0], "count": K.num(p[1]), "days": K.num(p[2])})
+        d["staff"] = staff
+        K.save_sheet(self.conn, sh["id"], d)
+        self.reload()
+
+    def _trip(self, sh, nm):
+        d = K.sheet_data(sh)
+        t = d.get("trip") or {}
+        init = "%g;%g;%g;%g;%g;%g" % (K.num(t.get("days")), K.num(t.get("people")),
+                                      K.num(t.get("per_diem"), K.num(nm.get("per_diem"))),
+                                      K.num(t.get("hotel"), K.num(nm.get("hotel"))),
+                                      K.num(t.get("flight")), 
+                                      K.num(t.get("taxi"), K.num(nm.get("taxi"))))
+        v = simpledialog.askstring("Командировка",
+                                   "дней;человек;суточные;гостиница;перелёт;такси",
+                                   initialvalue=init, parent=self)
+        if v is None:
+            return
+        p = [K.num(x) for x in v.split(";")]
+        while len(p) < 6:
+            p.append(0)
+        d["trip"] = {"days": p[0], "people": p[1], "per_diem": p[2],
+                     "hotel": p[3], "flight": p[4], "taxi": p[5]}
+        K.save_sheet(self.conn, sh["id"], d)
+        self.reload()
+
+    # ---------- настройки ----------
+    def settings(self):
+        if not self._cid:
+            return
+        nm = K.norms(self.conn, self._cid)
+        fields = [("city", "Город"), ("per_diem", "Командировочные ₽/сутки"),
+                  ("hotel", "Гостиница ₽/сутки"), ("taxi", "Такси ₽"), ("flight", "Перелёт ₽"),
+                  ("work_days_year", "Рабочих дней в году"),
+                  ("unforeseen_pct", "Непредвиденные расходы, %"),
+                  ("sales_pct", "Расходы на продажу, % от маржи"),
+                  ("vat", "НДС, %"), ("norm_day_price", "Цена нормо-дня ₽"),
+                  ("amis_share", "Доля маржи АМИС, %"), ("delivery", "Доставка ₽"),
+                  ("orders_coef", "Коэффициент заказов")]
+        vals = {k: nm.get(k) for k, _ in fields}
+        for role, v in (nm.get("salary_month") or {}).items():
+            fields.append(("sal_" + role, "ЗП " + role + " ₽/мес"))
+            vals["sal_" + role] = v
+        def ok(v):
+            d = dict(nm)
+            for k, _ in fields:
+                if k.startswith("sal_"):
+                    d.setdefault("salary_month", {})[k[4:]] = K.num(v[k])
+                elif k == "city":
+                    d[k] = v[k]
+                else:
+                    d[k] = K.num(v[k])
+            K.save_norms(self.conn, self._cid, d)
+        self._row_form("Настройки договора и нормы", fields, vals, ok)
+
+    # ---------- Excel ----------
+    def do_import(self):
+        p = filedialog.askopenfilename(parent=self, title="Файл Расходы-Доходы.xlsx",
+                                       filetypes=[("Excel", "*.xlsx *.xlsm")])
+        if not p:
+            return
+        proj = self.project or simpledialog.askstring("Проект", "Проект договора:", parent=self)
+        if not proj:
+            return
+        try:
+            self._cid = K.import_xlsx(self.conn, self.db, p, proj.strip())
+        except Exception as e:
+            messagebox.showerror("Импорт", str(e), parent=self); return
+        self.reload()
+        messagebox.showinfo("Импорт", "Листы загружены. Проверьте галочки «Включать в расчёт» "
+                                      "и нажмите «Курс ЦБ по 1-му платежу».", parent=self)
+
+    def do_export(self):
+        if not self._cid:
+            return
+        ct = dict(self.conn.execute("SELECT * FROM amis_contracts WHERE id=?", (self._cid,)).fetchone())
+        p = filedialog.asksaveasfilename(parent=self, defaultextension=".xlsx",
+                                         initialfile="Расходы-Доходы_%s.xlsx" % ct["project_name"])
+        if not p:
+            return
+        try:
+            K.export_xlsx(self.conn, self.db, self._cid, p)
+        except Exception as e:
+            messagebox.showerror("Экспорт", str(e), parent=self); return
+        if messagebox.askyesno("Экспорт", "Сохранено:\n%s\n\nОткрыть?" % p, parent=self):
+            try:
+                os.startfile(p)
+            except Exception:
+                pass

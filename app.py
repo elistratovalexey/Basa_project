@@ -100,6 +100,15 @@ tk.Toplevel.grab_set = _safe_toplevel_grab_set
 
 
 class ProjectManagerApp:
+    def open_amis_contract(self):
+        """Договор АМИС: продажа, себестоимость, маржа."""
+        try:
+            from dialogs.amis_contract_dialog import AmisContractDialog
+        except ImportError as e:
+            messagebox.showerror("Договор АМИС", "Модуль недоступен: " + str(e))
+            return
+        AmisContractDialog(self.root, self.db_manager,
+                           getattr(self, "current_project", "") or "", self)
     def open_letters(self):
         """Отправка писем и корреспонденции."""
         try:
@@ -597,6 +606,7 @@ class ProjectManagerApp:
                    command=self.open_transport).pack(side=tk.LEFT, padx=10)
         ttk.Button(nav, text="Расчёт оснастки", style='Orders.TButton',
                    command=self.open_tooling_calc).pack(side=tk.LEFT, padx=10)
+        ttk.Button(nav, text="Договор АМИС", command=self.open_amis_contract).pack(side=tk.LEFT, padx=10)
         ttk.Button(nav, text="Паспортные данные",
                    command=self.open_passports).pack(side=tk.LEFT, padx=10)
         ttk.Button(nav, text="Отправка писем",

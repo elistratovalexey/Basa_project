@@ -1,0 +1,580 @@
+# -*- coding: utf-8 -*-
+"""Договор АМИС: ядро расчёта, хранение листов, расходы из Заказов/Закупок, курс ЦБ, Excel."""
+import json
+import os
+import re
+import urllib.request
+import xml.etree.ElementTree as ET
+from datetime import datetime
+
+DFMT = "%d.%m.%Y"
+COST_SHEETS = ["Оснастку", "МК", "Система безопастности", "Монтаж", "Обучение",
+               "ПНР", "Программа", "Ввод в эксплуатацию", "КД"]
+ROLES = ["Слесарь", "Сваршик", "Токарь", "Электронщик", "Инженер-технолог", "Конструктор"]
+DEF_NORMS = {
+    "city": "Новочеркасск", "per_diem": 700.0, "hotel": 5000.0, "flight": 0.0, "taxi": 2500.0,
+    "salary_month": {"Слесарь": 120000, "Токарь": 120000, "Инженер-технолог": 150000,
+                     "Электронщик": 150000, "Сваршик": 130000, "Конструктор": 130000},
+    "work_days_year": 247, "unforeseen_pct": 40.0, "sales_pct": 60.0, "vat": 22.0,
+    "norm_day_price": 6581.0, "amis_share": 50.0, "delivery": 400000.0, "orders_coef": 1.8,
+}
+
+
+def num(v, d=0.0):
+    try:
+        return float(str(v).replace(" ", "").replace("\u00a0", "").replace(",", "."))
+    except (TypeError, ValueError):
+        return d
+
+
+def money(v):
+    return "{:,.2f}".format(num(v)).replace(",", " ").replace(".", ",") + " ₽"
+
+
+def pdate(v):
+    if not v:
+        return ""
+    if isinstance(v, datetime):
+        return v.strftime(DFMT)
+    t = str(v).strip()
+    for f in (DFMT, "%d.%m.%y", "%d-%m-%y", "%Y-%m-%d", "%Y-%m-%d %H:%M:%S", "%d/%m/%Y"):
+        try:
+            return datetime.strptime(t, f).strftime(DFMT)
+        except ValueError:
+            pass
+    return t
+
+
+def dord(v):
+    try:
+        return datetime.strptime(pdate(v), DFMT).toordinal()
+    except Exception:
+        return 99999999
+
+
+def ensure(conn):
+    conn.execute("""CREATE TABLE IF NOT EXISTS amis_contracts (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, project_name TEXT UNIQUE NOT NULL,
+        rate REAL DEFAULT 0, rate_date TEXT DEFAULT '', first_payment TEXT DEFAULT '',
+        norms TEXT DEFAULT '', updated_at TEXT DEFAULT '')""")
+    conn.execute("""CREATE TABLE IF NOT EXISTS amis_contract_sheets (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, contract_id INTEGER NOT NULL,
+        name TEXT NOT NULL, pos INTEGER DEFAULT 0, kind TEXT DEFAULT 'cost',
+        enabled INTEGER DEFAULT 1, data TEXT DEFAULT '')""")
+    conn.commit()
+
+
+def contracts(conn):
+    return [dict(r) for r in conn.execute("SELECT * FROM amis_contracts ORDER BY project_name")]
+
+
+def new_contract(conn, project):
+    ensure(conn)
+    cur = conn.execute("INSERT OR IGNORE INTO amis_contracts (project_name, norms, updated_at) "
+                       "VALUES (?,?,?)", (project, json.dumps(DEF_NORMS, ensure_ascii=False),
+                                          datetime.now().strftime("%d.%m.%Y %H:%M:%S")))
+    conn.commit()
+    r = conn.execute("SELECT id FROM amis_contracts WHERE project_name=?", (project,)).fetchone()
+    cid = r[0]
+    if not conn.execute("SELECT id FROM amis_contract_sheets WHERE contract_id=?", (cid,)).fetchone():
+        add_sheet(conn, cid, "Входящие данные", "input", {"rows": []})
+        add_sheet(conn, cid, "Расчет", "calc", {})
+        for i, n in enumerate(COST_SHEETS):
+            add_sheet(conn, cid, n, "cost", {"rows": [], "staff": [], "trip": {}})
+        add_sheet(conn, cid, "Нормы", "norms", {})
+    return cid
+
+
+def sheets(conn, cid):
+    return [dict(r) for r in conn.execute(
+        "SELECT * FROM amis_contract_sheets WHERE contract_id=? ORDER BY pos, id", (cid,))]
+
+
+def add_sheet(conn, cid, name, kind="cost", data=None):
+    pos = conn.execute("SELECT IFNULL(MAX(pos),-1)+1 p FROM amis_contract_sheets "
+                       "WHERE contract_id=?", (cid,)).fetchone()[0]
+    conn.execute("INSERT INTO amis_contract_sheets (contract_id,name,pos,kind,enabled,data) "
+                 "VALUES (?,?,?,?,1,?)", (cid, name, pos, kind,
+                                          json.dumps(data or {}, ensure_ascii=False)))
+    conn.commit()
+
+
+def del_sheet(conn, sid):
+    conn.execute("DELETE FROM amis_contract_sheets WHERE id=?", (sid,))
+    conn.commit()
+
+
+def save_sheet(conn, sid, data=None, enabled=None, name=None):
+    if data is not None:
+        conn.execute("UPDATE amis_contract_sheets SET data=? WHERE id=?",
+                     (json.dumps(data, ensure_ascii=False), sid))
+    if enabled is not None:
+        conn.execute("UPDATE amis_contract_sheets SET enabled=? WHERE id=?",
+                     (1 if enabled else 0, sid))
+    if name:
+        conn.execute("UPDATE amis_contract_sheets SET name=? WHERE id=?", (name, sid))
+    conn.commit()
+
+
+def sheet_data(sh):
+    try:
+        return json.loads(sh.get("data") or "{}")
+    except Exception:
+        return {}
+
+
+def norms(conn, cid):
+    r = conn.execute("SELECT norms FROM amis_contracts WHERE id=?", (cid,)).fetchone()
+    d = dict(DEF_NORMS)
+    try:
+        d.update(json.loads((r[0] if r else "") or "{}"))
+    except Exception:
+        pass
+    d.setdefault("salary_month", DEF_NORMS["salary_month"])
+    return d
+
+
+def save_norms(conn, cid, d):
+    conn.execute("UPDATE amis_contracts SET norms=?, updated_at=? WHERE id=?",
+                 (json.dumps(d, ensure_ascii=False),
+                  datetime.now().strftime("%d.%m.%Y %H:%M:%S"), cid))
+    conn.commit()
+
+
+def day_rate(role, nm):
+    m = num((nm.get("salary_month") or {}).get(role))
+    days = num(nm.get("work_days_year"), 247) or 247
+    return m * 12.0 / days
+
+
+def staff_cost(data, nm):
+    total = 0.0
+    rows = []
+    for s in data.get("staff") or []:
+        role = s.get("role") or "Слесарь"
+        cnt, days = num(s.get("count")), num(s.get("days"))
+        r = day_rate(role, nm)
+        v = cnt * days * r
+        total += v
+        rows.append((role, cnt, days, r, v))
+    return total, rows
+
+
+def trip_cost(data, nm):
+    t = data.get("trip") or {}
+    if not t:
+        return 0.0, []
+    days, people = num(t.get("days")), num(t.get("people"))
+    if days <= 0 or people <= 0:
+        return 0.0, []
+    pd = num(t.get("per_diem"), num(nm.get("per_diem")))
+    ho = num(t.get("hotel"), num(nm.get("hotel")))
+    fl = num(t.get("flight"), num(nm.get("flight")))
+    tx = num(t.get("taxi"), num(nm.get("taxi")))
+    per = pd + ho + tx
+    total = days * people * per + fl * people * 2
+    return total, [("Командировочные", days, people, pd, days * people * pd),
+                   ("Гостиница", days, people, ho, days * people * ho),
+                   ("Такси", days, people, tx, days * people * tx),
+                   ("Перелёт туда-обратно", people, 2, fl, fl * people * 2)]
+
+
+def sheet_total(data, nm):
+    rows = [(r.get("name") or "", num(r.get("qty"), 1), num(r.get("price")),
+             num(r.get("qty"), 1) * num(r.get("price")))
+            for r in (data.get("rows") or [])]
+    base = sum(r[3] for r in rows)
+    st, srows = staff_cost(data, nm)
+    tp, trows = trip_cost(data, nm)
+    sub = base + st + tp
+    pct = num(data.get("unforeseen_pct"), num(nm.get("unforeseen_pct"), 40))
+    unf = sub * pct / 100.0
+    total = sub + unf
+    return {"rows": rows, "base": base, "staff": st, "staff_rows": srows,
+            "trip": tp, "trip_rows": trows, "unforeseen": unf, "pct": pct, "total": total}
+
+
+def iterate_sales(S, C, D, p, tol=0.01, max_iter=500):
+    """R = p*M, M = S - C - D - R. Итерации + точное решение."""
+    base = S - C - D
+    M, R, n = base, 0.0, 0
+    for n in range(1, max_iter + 1):
+        R = p * M
+        newM = base - R
+        if abs(newM - M) < tol:
+            M = newM
+            break
+        M = newM
+    exact = base / (1.0 + p) if (1.0 + p) else base
+    return {"margin": M, "sales_cost": R, "iters": n, "exact_margin": exact,
+            "exact_sales": p * exact}
+
+
+def first_payment(db, project):
+    try:
+        pid = db.get_project_id(project)
+        if not pid:
+            return ""
+        rows = [dict(r) for r in db.get_payments(pid)]
+        paid = [r for r in rows if r.get("paid")]
+        use = paid or rows
+        use = [r for r in use if pdate(r.get("date"))]
+        if not use:
+            return ""
+        return pdate(min(use, key=lambda r: dord(r.get("date"))).get("date"))
+    except Exception:
+        return ""
+
+
+def cbr_rates(date_str=""):
+    url = "https://www.cbr.ru/scripts/XML_daily.asp"
+    d = pdate(date_str)
+    if d:
+        url += "?date_req=" + d.replace(".", "/")
+    with urllib.request.urlopen(url, timeout=20) as resp:
+        root = ET.fromstring(resp.read().decode("windows-1251"))
+    out = {"RUB": 1.0}
+    for v in root.findall("Valute"):
+        code = v.findtext("CharCode")
+        val = num(v.findtext("Value"))
+        nom = num(v.findtext("Nominal"), 1) or 1
+        out[code] = val / nom
+    return out
+
+
+def fix_rate(conn, db, cid, project, log=None):
+    d = first_payment(db, project)
+    if not d:
+        d = datetime.now().strftime(DFMT)
+    rates = cbr_rates(d)
+    try:
+        db.save_rates(rates, d)
+    except Exception:
+        pass
+    conn.execute("UPDATE amis_contracts SET rate=?, rate_date=?, first_payment=? WHERE id=?",
+                 (rates.get("EUR", 0.0), d, d, cid))
+    conn.commit()
+    if log:
+        log("Курс ЦБ на %s: EUR %.4f" % (d, rates.get("EUR", 0.0)))
+    return d, rates.get("EUR", 0.0)
+
+
+def project_costs(db, conn, project, date_str=""):
+    """Расходы: Заказы → ВЕКТОР (× коэф), Закупки Россия → по плательщику."""
+    out = {"vector_orders": 0.0, "vector_specs": 0.0, "amis_specs": 0.0, "rows": []}
+    try:
+        pid = db.get_project_id(project)
+    except Exception:
+        pid = None
+    coef = 1.8
+    try:
+        coef = db.get_orders_cost_coef(project)
+    except Exception:
+        pass
+
+    def rub(v, cur):
+        try:
+            return v * db.get_rate(cur, date_str)
+        except Exception:
+            return v
+    c = conn.cursor()
+    for o in c.execute("SELECT article,name,quantity,price,currency FROM orders "
+                       "WHERE project_name=?", (project,)):
+        d = dict(o)
+        base = num(d.get("quantity")) * num(d.get("price"))
+        v = rub(base * coef, d.get("currency"))
+        out["vector_orders"] += v
+        out["rows"].append(("ВЕКТОР", "Заказ", (d.get("article") or d.get("name") or ""), v))
+    try:
+        from dialogs.pru_inline import payer_get
+    except Exception:
+        payer_get = lambda *a: ""
+    for s in c.execute("SELECT id,supplier,name,total,quantity,price,currency,note "
+                       "FROM purchase_specifications WHERE project_id=?", (pid,)):
+        d = dict(s)
+        v = num(d.get("total")) or num(d.get("quantity")) * num(d.get("price"))
+        if v <= 0:
+            continue
+        rv = rub(v, d.get("currency"))
+        try:
+            payer = payer_get(conn, project, d.get("id")) or ""
+        except Exception:
+            payer = ""
+        blob = (payer + " " + str(d.get("name") or "") + " " + str(d.get("note") or "")).upper()
+        owner = "АМИС" if "АМИС" in blob else "ВЕКТОР"
+        out["amis_specs" if owner == "АМИС" else "vector_specs"] += rv
+        out["rows"].append((owner, "Закупка РФ", "%s · %s" % (d.get("supplier") or "", d.get("name") or ""), rv))
+    return out
+
+
+def calc(conn, db, cid):
+    r = conn.execute("SELECT * FROM amis_contracts WHERE id=?", (cid,)).fetchone()
+    if not r:
+        return {}
+    ct = dict(r)
+    project = ct["project_name"]
+    nm = norms(conn, cid)
+    shs = sheets(conn, cid)
+    rate = num(ct.get("rate")) or 87.6
+    vat = num(nm.get("vat"), 22) / 100.0
+    inp = next((s for s in shs if s["kind"] == "input"), None)
+    idata = sheet_data(inp) if inp else {}
+    sell = 0.0
+    sell_rows = []
+    for row in idata.get("rows") or []:
+        q = num(row.get("qty"), 1)
+        pr = num(row.get("price_rub"))
+        pe = num(row.get("price_eur"))
+        v = q * (pr + pe * rate)
+        sell += v
+        sell_rows.append((row.get("owner") or "Вектор", row.get("name") or "", q, pr, pe, v))
+    costs = []
+    amis_sheets = 0.0
+    for s in shs:
+        if s["kind"] != "cost" or not s["enabled"]:
+            continue
+        t = sheet_total(sheet_data(s), nm)
+        amis_sheets += t["total"]
+        costs.append((s["name"], t))
+    pc = project_costs(db, conn, project, ct.get("rate_date") or "")
+    C = amis_sheets + pc["vector_orders"] + pc["vector_specs"] + pc["amis_specs"]
+    D = num(nm.get("delivery"))
+    p = num(nm.get("sales_pct"), 60) / 100.0
+    it = iterate_sales(sell, C, D, p)
+    M = it["margin"]
+    share = num(nm.get("amis_share"), 50) / 100.0
+    return {"contract": ct, "project": project, "norms": nm, "rate": rate, "vat": vat,
+            "sell": sell, "sell_rows": sell_rows, "cost_sheets": costs,
+            "amis_sheets": amis_sheets, "proj": pc, "cost": C, "delivery": D,
+            "sales_pct": p, "it": it, "margin": M, "sales_cost": it["sales_cost"],
+            "margin_vat": M * (1 + vat), "sell_vat": sell * (1 + vat),
+            "amis_margin": M * (1 + vat) * share, "vector_margin": M * (1 + vat) * (1 - share)}
+
+
+# ================= Excel =================
+def export_xlsx(conn, db, cid, path):
+    import openpyxl
+    from openpyxl.styles import Font, Alignment, PatternFill
+    res = calc(conn, db, cid)
+    nm = res["norms"]
+    wb = openpyxl.Workbook()
+    bold = Font(bold=True)
+    ws = wb.active
+    ws.title = "Входящие данные"
+    ws.append(["Курс", res["rate"], "дата", res["contract"].get("rate_date") or ""])
+    ws.append(["Чье", "Необходимое оборудование", "кол-во, ед.", "цена без НДС ₽",
+               "сумма без НДС ₽", "цена без НДС €", "сумма без НДС €", "итого ₽"])
+    for c in ws[2]:
+        c.font = bold
+    for owner, name, q, pr, pe, v in res["sell_rows"]:
+        ws.append([owner, name, q, pr, q * pr, pe, q * pe, round(v, 2)])
+    ws.append(["", "Итого, без НДС:", "", "", "", "", "", round(res["sell"], 2)])
+    ws.append(["", "НДС %g%%:" % (res["vat"] * 100), "", "", "", "", "",
+               round(res["sell_vat"], 2)])
+    for col, w in (("A", 14), ("B", 52), ("C", 12), ("D", 18), ("E", 18), ("F", 16), ("G", 16), ("H", 18)):
+        ws.column_dimensions[col].width = w
+
+    cs = wb.create_sheet("Расчет")
+    cs.append(["№", "Наименование", "кол-во", "Чья с/с", "Себестоимость без НДС",
+               "Себестоимость с НДС", "Продажа без НДС", "Продажа с НДС",
+               "Маржа без НДС", "Маржа с НДС"])
+    for c in cs[1]:
+        c.font = bold
+    k = 1 + res["vat"]
+    for i, (owner, name, q, pr, pe, v) in enumerate(res["sell_rows"], 1):
+        cs.append([i, name, q, owner, 0, 0, round(v, 2), round(v * k, 2), "", ""])
+    cs.append(["", "Расходы на продажу %g%% от маржи" % (res["sales_pct"] * 100), 1, "Вектор",
+               round(res["sales_cost"], 2), round(res["sales_cost"] * k, 2), "", "",
+               round(-res["sales_cost"], 2), round(-res["sales_cost"] * k, 2)])
+    cs.append(["", "Доставка", 1, "Вектор", round(res["delivery"], 2),
+               round(res["delivery"] * k, 2), "", "", round(-res["delivery"], 2),
+               round(-res["delivery"] * k, 2)])
+    cs.append(["", "ИТОГО", "", "", round(res["cost"], 2), round(res["cost"] * k, 2),
+               round(res["sell"], 2), round(res["sell_vat"], 2),
+               round(res["margin"], 2), round(res["margin_vat"], 2)])
+    for c in cs[cs.max_row]:
+        c.font = bold
+    cs.append([])
+    cs.append(["", "Себестоимость АМИС (листы)", round(res["amis_sheets"], 2)])
+    cs.append(["", "Заказы ВЕКТОР × коэф", round(res["proj"]["vector_orders"], 2)])
+    cs.append(["", "Закупки РФ ВЕКТОР", round(res["proj"]["vector_specs"], 2)])
+    cs.append(["", "Закупки РФ АМИС", round(res["proj"]["amis_specs"], 2)])
+    cs.append(["", "Маржа АМИС", round(res["amis_margin"], 2)])
+    cs.append(["", "Маржа Вектор", round(res["vector_margin"], 2)])
+    cs.append(["", "Итераций расчёта", res["it"]["iters"],
+               "точная маржа", round(res["it"]["exact_margin"], 2)])
+    for col, w in (("A", 6), ("B", 52), ("C", 10), ("D", 12), ("E", 20), ("F", 20),
+                   ("G", 20), ("H", 20), ("I", 20), ("J", 20)):
+        cs.column_dimensions[col].width = w
+
+    for sh in sheets(conn, cid):
+        if sh["kind"] != "cost":
+            continue
+        d = sheet_data(sh)
+        t = sheet_total(d, nm)
+        s = wb.create_sheet(sh["name"][:31])
+        s.append(["Включать в расчёт", "да" if sh["enabled"] else "нет"])
+        s.append(["Наименование", "Кол-во", "Цена в руб (без НДС)", "Сумма"])
+        for c in s[2]:
+            c.font = bold
+        for n_, q, pr, v in t["rows"]:
+            s.append([n_, q, pr, round(v, 2)])
+        if t["staff"]:
+            s.append(["Расходы на персонал", 1, round(t["staff"], 2), round(t["staff"], 2)])
+        if t["trip"]:
+            s.append(["Командировки", 1, round(t["trip"], 2), round(t["trip"], 2)])
+        s.append(["Непредвиденные расходы %g%%" % t["pct"], 1, round(t["unforeseen"], 2),
+                  round(t["unforeseen"], 2)])
+        s.append(["Итого:", "", round(t["total"], 2), ""])
+        for c in s[s.max_row]:
+            c.font = bold
+        s.append([])
+        s.append(["Персонал", "Кол-во", "Дней", "ЗП/день", "Сумма"])
+        for r in t["staff_rows"]:
+            s.append(list(r))
+        s.append(["Командировки", "Дней", "Человек", "Ставка", "Сумма"])
+        for r in t["trip_rows"]:
+            s.append(list(r))
+        for col, w in (("A", 56), ("B", 12), ("C", 20), ("D", 18), ("E", 18)):
+            s.column_dimensions[col].width = w
+
+    ns = wb.create_sheet("Нормы")
+    ns.append(["Параметр", "Значение"])
+    for c in ns[1]:
+        c.font = bold
+    for kk in ("city", "per_diem", "hotel", "flight", "taxi", "work_days_year",
+               "unforeseen_pct", "sales_pct", "vat", "norm_day_price", "amis_share",
+               "delivery", "orders_coef"):
+        ns.append([kk, nm.get(kk)])
+    ns.append([])
+    ns.append(["Категория", "ЗП в месяц", "ЗП в сутки с налогами"])
+    for role, v in (nm.get("salary_month") or {}).items():
+        ns.append([role, v, round(day_rate(role, nm), 2)])
+    ns.column_dimensions["A"].width = 34
+    ns.column_dimensions["B"].width = 20
+    ns.column_dimensions["C"].width = 24
+    wb.save(path)
+    return path
+
+
+def _rows_of(ws):
+    return [list(r) for r in ws.iter_rows(values_only=True)]
+
+
+def import_xlsx(conn, db, path, project):
+    import openpyxl
+    wb = openpyxl.load_workbook(path, data_only=True)
+    cid = new_contract(conn, project)
+    nm = norms(conn, cid)
+    conn.execute("DELETE FROM amis_contract_sheets WHERE contract_id=?", (cid,))
+    conn.commit()
+    names = wb.sheetnames
+    inp = next((n for n in names if "входн" in n.lower()), None)
+    rows = []
+    if inp:
+        data = _rows_of(wb[inp])
+        for r in data:
+            cells = [("" if c is None else c) for c in r]
+            if len(cells) < 5:
+                continue
+            own = str(cells[0] or "").strip()
+            name = str(cells[1] or "").strip()
+            if not name or own.lower().startswith("курс") or "итого" in name.lower() or "ндс" in name.lower():
+                if own.lower().startswith("курс"):
+                    nm["rate_hint"] = num(cells[1])
+                continue
+            q = num(cells[2], 1)
+            pr = num(cells[3])
+            pe = num(cells[7]) if len(cells) > 7 else 0.0
+            if pr or pe:
+                rows.append({"owner": own or "Вектор", "name": name, "qty": q,
+                             "price_rub": pr, "price_eur": pe})
+    add_sheet(conn, cid, "Входящие данные", "input", {"rows": rows})
+    add_sheet(conn, cid, "Расчет", "calc", {})
+    calc_ws = next((n for n in names if n.lower().startswith("расчет")), None)
+    if calc_ws:
+        for r in _rows_of(wb[calc_ws]):
+            j = " ".join(str(c or "") for c in r).lower()
+            m = re.search(r"расходы на продажу\s*(\d+[.,]?\d*)\s*%", j)
+            if m:
+                nm["sales_pct"] = num(m.group(1))
+            if "доставка" in j:
+                for c in reversed(r):
+                    if num(c) > 0:
+                        nm["delivery"] = num(c)
+                        break
+            m2 = re.search(r"ндс\s*(\d+[.,]?\d*)\s*%", j)
+            if m2:
+                nm["vat"] = num(m2.group(1))
+    SKIP = ("расходы на персонал", "непредвиденные", "итого", "наценка", "командировк",
+            "кол-во", "зп", "тип сотрудника", "-зп", "категор")
+    for n in names:
+        low = n.lower()
+        if low.startswith(("входящие", "расчет", "нормы")) or "http" in low:
+            continue
+        data = _rows_of(wb[n])
+        srows, staff, trip = [], [], {}
+        roles_idx = None
+        for i, r in enumerate(data):
+            cells = [("" if c is None else c) for c in r]
+            j = " ".join(str(c) for c in cells).lower()
+            if roles_idx is None and sum(1 for c in cells if str(c).strip() in ROLES) >= 2:
+                roles_idx = i
+                continue
+            if roles_idx is not None and i == roles_idx + 1:
+                counts = [num(c) for c in cells]
+                continue
+            if roles_idx is not None and i == roles_idx + 2:
+                for k, role in enumerate([str(c).strip() for c in data[roles_idx]]):
+                    if role in ROLES and k < len(counts) and counts[k] > 0:
+                        dd = num(cells[k]) if k < len(cells) else 0
+                        if dd > 0:
+                            staff.append({"role": role, "count": counts[k], "days": dd})
+                roles_idx = -1
+                continue
+            if j.startswith("кол-во дней"):
+                trip["days"] = num(cells[1])
+            elif j.startswith("кол-во человек"):
+                trip["people"] = num(cells[1])
+            elif "командировочные" in j and num(cells[1]):
+                trip["per_diem"] = num(cells[1])
+            elif "гостиница" in j and num(cells[1]):
+                trip["hotel"] = num(cells[1])
+            elif "такси" in j and num(cells[1]):
+                trip["taxi"] = num(cells[1])
+            if not cells or not str(cells[0]).strip():
+                continue
+            name = str(cells[0]).strip()
+            if any(t in name.lower() for t in SKIP):
+                continue
+            price = num(cells[2]) if len(cells) > 2 else 0
+            if price <= 0:
+                continue
+            srows.append({"name": name, "qty": num(cells[1], 1) or 1, "price": price})
+        add_sheet(conn, cid, n, "cost", {"rows": srows, "staff": staff, "trip": trip})
+    ns = next((n for n in names if n.lower().startswith("нормы")), None)
+    if ns:
+        for r in _rows_of(wb[ns]):
+            cells = [("" if c is None else c) for c in r]
+            key = str(cells[0] or "").strip()
+            if key in ROLES and len(cells) > 1 and num(cells[1]):
+                nm.setdefault("salary_month", {})[key] = num(cells[1])
+            elif "командировочные" in key.lower():
+                nm["per_diem"] = num(cells[1]) or nm["per_diem"]
+            elif "гостиница" in key.lower():
+                nm["hotel"] = num(cells[1]) or nm["hotel"]
+            elif "такси" in key.lower():
+                nm["taxi"] = num(cells[1]) or nm["taxi"]
+            elif "непредвиденные" in key.lower():
+                for c in cells[1:]:
+                    if num(c):
+                        nm["unforeseen_pct"] = num(c) * (100 if num(c) < 1 else 1)
+                        break
+            elif "рабочих дней" in key.lower():
+                for c in cells[1:]:
+                    if num(c) > 100:
+                        nm["work_days_year"] = num(c)
+                        break
+    add_sheet(conn, cid, "Нормы", "norms", {})
+    save_norms(conn, cid, nm)
+    return cid
