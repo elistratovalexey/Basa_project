@@ -157,9 +157,13 @@ class ProjectManagerApp:
                     yield ch
                     for x in _walk(ch):
                         yield x
-            wanted = [("ОТВЕЗ в АМИС", "open_amis"),
+            wanted = [("ЗРС", "open_zrs"),
+                      ("ОТВЕЗ в АМИС", "open_amis"),
                       ("ЗАКАЗ ТРАНСПОРТА", "open_transport"),
-                      ("Расчёт оснастки", "open_tooling_calc")]
+                      ("Расчёт оснастки", "open_tooling_calc"),
+                      ("Договор АМИС", "open_amis_contract"),
+                      ("Паспортные данные", "open_passports"),
+                      ("Отправка писем", "open_letters")]
             alive = {}
             anchor = None
             for w in _walk(self.root):
@@ -178,10 +182,10 @@ class ProjectManagerApp:
                        if l not in alive and callable(getattr(self, m, None))]
             if not missing:
                 return
-            if anchor is None:
+            if anchor is None and getattr(self, "nav2", None) is None:
                 return
-            row = anchor.master
-            mgr = anchor.winfo_manager()
+            row = getattr(self, "nav2", None) or anchor.master
+            mgr = "pack" if getattr(self, "nav2", None) is not None else anchor.winfo_manager()
             prev = anchor
             for label, meth in missing:
                 b = _ttk.Button(row, text=label, command=getattr(self, meth))
@@ -594,35 +598,37 @@ class ProjectManagerApp:
                    command=lambda: self.make_backup(silent=False)).pack(side=tk.LEFT, padx=10)
         ttk.Button(nav, text="СКЛАД", command=self.open_warehouse).pack(side=tk.LEFT, padx=1)
         # === Кнопка ЗАКАЗЫ перенесена сюда из вкладки «Закупки» ===
-        ttk.Button(nav, text="ЗАКАЗЫ", style='Orders.TButton',
+        ttk.Button(nav, text="ЗАКАЗЫ",
                    command=self.show_orders).pack(side=tk.LEFT, padx=10)
-        ttk.Button(nav, text="ЗРС", style='Orders.TButton',
-                   command=self.open_zrs).pack(side=tk.LEFT, padx=1)
-        ttk.Button(nav, text="АМИС", style='Orders.TButton',
-                   command=self.open_amis).pack(side=tk.LEFT, padx=1)
-        ttk.Button(nav, text="ОТВЕЗ в АМИС", style='Orders.TButton',
-                   command=self.open_amis).pack(side=tk.LEFT, padx=10)
-        ttk.Button(nav, text="ЗАКАЗ ТРАНСПОРТА", style='Orders.TButton',
-                   command=self.open_transport).pack(side=tk.LEFT, padx=10)
-        ttk.Button(nav, text="Расчёт оснастки", style='Orders.TButton',
-                   command=self.open_tooling_calc).pack(side=tk.LEFT, padx=10)
-        ttk.Button(nav, text="Договор АМИС", command=self.open_amis_contract).pack(side=tk.LEFT, padx=10)
-        ttk.Button(nav, text="Паспортные данные",
-                   command=self.open_passports).pack(side=tk.LEFT, padx=10)
-        ttk.Button(nav, text="Отправка писем",
-                   command=self.open_letters).pack(side=tk.LEFT, padx=10)
+        # === вторая строка: модули, начиная от ЗРС и правее ===
+        self.nav2 = ttk.Frame(frame_project)
+        self.nav2.grid(row=1, column=0, columnspan=6, sticky="w", pady=(0, 5))
+        ttk.Button(self.nav2, text="ЗРС",
+                   command=self.open_zrs).pack(side=tk.LEFT, padx=(0, 4))
+        ttk.Button(self.nav2, text="ОТВЕЗ в АМИС",
+                   command=self.open_amis).pack(side=tk.LEFT, padx=4)
+        ttk.Button(self.nav2, text="ЗАКАЗ ТРАНСПОРТА",
+                   command=self.open_transport).pack(side=tk.LEFT, padx=4)
+        ttk.Button(self.nav2, text="Расчёт оснастки",
+                   command=self.open_tooling_calc).pack(side=tk.LEFT, padx=4)
+        ttk.Button(self.nav2, text="Договор АМИС",
+                   command=self.open_amis_contract).pack(side=tk.LEFT, padx=4)
+        ttk.Button(self.nav2, text="Паспортные данные",
+                   command=self.open_passports).pack(side=tk.LEFT, padx=4)
+        ttk.Button(self.nav2, text="Отправка писем",
+                   command=self.open_letters).pack(side=tk.LEFT, padx=4)
 
-        ttk.Label(frame_project, text="Проект:").grid(row=1, column=0, sticky="w", pady=5)
+        ttk.Label(frame_project, text="Проект:").grid(row=2, column=0, sticky="w", pady=5)
         self.combo_projects = ttk.Combobox(frame_project, state="readonly", width=40)
-        self.combo_projects.grid(row=1, column=1, sticky="w", padx=5)
+        self.combo_projects.grid(row=2, column=1, sticky="w", padx=5)
         self.combo_projects.bind("<<ComboboxSelected>>", self.on_project_select)
         ttk.Button(frame_project, text="Открыть папку",
-                   command=self.open_project_dir).grid(row=1, column=2, padx=5)
+                   command=self.open_project_dir).grid(row=2, column=2, padx=5)
         ttk.Button(frame_project, text="Настройки",
-                   command=self.open_settings).grid(row=1, column=3, padx=5)
-        ttk.Label(frame_project, text="Адрес доставки:").grid(row=2, column=0, sticky="w", pady=5)
+                   command=self.open_settings).grid(row=2, column=3, padx=5)
+        ttk.Label(frame_project, text="Адрес доставки:").grid(row=3, column=0, sticky="w", pady=5)
         self.entry_delivery_address = ttk.Entry(frame_project, width=60)
-        self.entry_delivery_address.grid(row=2, column=1, columnspan=3, sticky="ew", padx=5)
+        self.entry_delivery_address.grid(row=3, column=1, columnspan=3, sticky="ew", padx=5)
 
         frame_log = ttk.LabelFrame(self.root, text="Журнал", padding=5)
         frame_log.pack(side=tk.BOTTOM, fill="x", padx=10, pady=(0, 5))
