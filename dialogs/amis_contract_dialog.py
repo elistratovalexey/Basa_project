@@ -442,23 +442,28 @@ class AmisContractDialog(tk.Toplevel):
             staff = [{"role": "Слесарь", "count": 0, "days": 0,
                       "rate": K.day_rate("Слесарь", nm)}]
         roles = [s.get("role") or "Слесарь" for s in staff]
-        cols = [("r%d" % i, r, 84) for i, r in enumerate(roles)]
+        LAB = {"cnt": "Кол-во работников", "days": "Кол-во дней",
+               "sal": "ЗП", "rate": "ЗП ₽/сутки с отчислениями"}
+        cols = [("lab", "Показатель", 165)] + [("r%d" % i, r, 86) for i, r in enumerate(roles)]
         tv = ttk.Treeview(box, columns=[c[0] for c in cols], show="headings", height=4)
         for k, lab, w in cols:
             tv.heading(k, text=lab)
-            tv.column(k, width=w, anchor="e")
+            tv.column(k, width=w, anchor="w" if k == "lab" else "e",
+                      stretch=(k == "lab"), minwidth=60 if k == "lab" else 50)
         cnt = [K.num(s.get("count")) for s in staff]
         days = [K.num(s.get("days")) for s in staff]
         rate = [K.num(s.get("rate")) or K.day_rate(r, nm) for r, s in zip(roles, staff)]
         sal = [c * dd * rr for c, dd, rr in zip(cnt, days, rate)]
         fmt = lambda v: ("%g" % v)
-        tv.insert("", tk.END, iid="cnt", values=[fmt(v) for v in cnt])
-        tv.insert("", tk.END, iid="days", values=[fmt(v) for v in days])
-        tv.insert("", tk.END, iid="sal", values=[K.money(v) for v in sal])
-        tv.insert("", tk.END, iid="rate", values=[K.money(v) for v in rate])
+        tv.insert("", tk.END, iid="cnt", values=[LAB["cnt"]] + [fmt(v) for v in cnt])
+        tv.insert("", tk.END, iid="days", values=[LAB["days"]] + [fmt(v) for v in days])
+        tv.insert("", tk.END, iid="sal", values=[LAB["sal"]] + [K.money(v) for v in sal])
+        tv.insert("", tk.END, iid="rate", values=[LAB["rate"]] + [K.money(v) for v in rate])
+        tv.tag_configure("calc", background="#f4f6f8")
+        tv.item("sal", tags=("calc",))
         tv.pack(fill="x")
-        ttk.Label(box, text="строки: кол-во · дней · ЗП · ₽/сутки (правки: 1,2,4)",
-                  foreground="#666").pack(anchor="w", pady=(2, 0))
+        ttk.Label(box, text="Двойной клик по значению — изменить. Строка «ЗП» считается автоматически.",
+                  foreground="#666", wraplength=430, justify="left").pack(anchor="w", pady=(2, 0))
         tot = ttk.Label(box, text="Итого: %s" % K.money(sum(sal)),
                         font=("Arial", 10, "bold"), foreground="#b8860b")
         tot.pack(anchor="w", pady=(2, 4))
@@ -511,8 +516,10 @@ class AmisContractDialog(tk.Toplevel):
             col = tv.identify_column(ev.x)
             if row not in ("cnt", "days", "rate") or not col:
                 return
-            i = int(col[1:]) - 1
-            if i >= len(roles):
+            if col == "#1":
+                return
+            i = int(col[1:]) - 2
+            if i < 0 or i >= len(roles):
                 return
             box_ = tv.bbox(row, col)
             if not box_:
