@@ -276,7 +276,7 @@ class AmisContractDialog(tk.Toplevel):
         tv = ttk.Treeview(f, columns=[c[0] for c in cols], show="headings", height=14)
         for k, t, w in cols:
             tv.heading(k, text=t)
-            tv.column(k, width=w, anchor="w" if k in ("name", "role", "item") else "e")
+            tv.column(k, width=w, anchor="w" if k in ("name", "role", "item", "own", "owner") else "e")
         for r in rows:
             tv.insert("", tk.END, values=r)
         if total:
@@ -320,7 +320,7 @@ class AmisContractDialog(tk.Toplevel):
             v = q * (_pr if _pr > 0 else _pe * rate)
             tot += v
             rows.append((r.get("owner") or "", r.get("name") or "", q,
-                         K.money(r.get("price_rub")), K.money(r.get("price_eur")), K.money(v)))
+                         K.money(r.get("price_rub")), K.money_eur(r.get("price_eur")), K.money(v)))
         tv = self._grid(f, [("owner", "Чье", 110), ("name", "Необходимое оборудование", 420),
                             ("qty", "Кол-во", 80), ("pr", "Цена ₽ б/НДС", 140),
                             ("pe", "Цена € б/НДС", 140), ("sum", "Итого ₽", 160)],
@@ -351,19 +351,33 @@ class AmisContractDialog(tk.Toplevel):
 
     def _calc_tab(self, f, res):
         k = 1 + res["vat"]
+        info = ttk.Frame(f)
+        info.pack(side=tk.TOP, fill="x", pady=(0, 6))
+        ttk.Label(info, foreground="#0a58ca", justify="left",
+                  text="Себестоимость Вектор (заказы × коэф + закупки РФ): %s   ·   "
+                       "Себестоимость АМИС (листы + закупки РФ): %s"
+                       % (K.money(res.get("vector_cost")), K.money(res.get("amis_cost")))
+                  ).pack(side=tk.LEFT)
         rows = []
-        for i, (own, name, q, pr, pe, v) in enumerate(res["sell_rows"], 1):
-            rows.append((i, name, q, own, K.money(v), K.money(v * k)))
+        for i, a in enumerate(res.get("alloc") or [], 1):
+            rows.append((i, a["name"], ("%g" % a["qty"]), a["owner"],
+                         K.money(a["cost"]), K.money(a["cost"] * k),
+                         K.money(a["sale"]), K.money(a["sale"] * k),
+                         K.money(a["margin"]), K.money(a["margin"] * k)))
+        R, D = res["sales_cost"], res["delivery"]
         rows.append(("", "Расходы на продажу %g%% от маржи" % (res["sales_pct"] * 100), 1, "Вектор",
-                     K.money(-res["sales_cost"]), K.money(-res["sales_cost"] * k)))
-        rows.append(("", "Доставка", 1, "Вектор", K.money(-res["delivery"]), K.money(-res["delivery"] * k)))
-        rows.append(("", "Себестоимость листов АМИС", "", "", K.money(res["amis_sheets"]), ""))
-        rows.append(("", "Заказы ВЕКТОР × коэф", "", "", K.money(res["proj"]["vector_orders"]), ""))
-        rows.append(("", "Закупки РФ · ВЕКТОР", "", "", K.money(res["proj"]["vector_specs"]), ""))
-        rows.append(("", "Закупки РФ · АМИС", "", "", K.money(res["proj"]["amis_specs"]), ""))
-        self._grid(f, [("n", "№", 50), ("name", "Наименование", 420), ("qty", "Кол-во", 80),
-                       ("own", "Чья с/с", 100), ("bn", "Без НДС", 170), ("sn", "С НДС", 170)],
-                   rows, ("", "ИТОГО маржа", "", "", K.money(res["margin"]), K.money(res["margin_vat"])))
+                     K.money(R), K.money(R * k), "", "", K.money(-R), K.money(-R * k)))
+        rows.append(("", "Доставка", 1, "Вектор",
+                     K.money(D), K.money(D * k), "", "", K.money(-D), K.money(-D * k)))
+        C, S = res["cost"], res["sell"]
+        self._grid(f, [("n", "№", 40), ("name", "Наименование", 300), ("qty", "Кол-во", 62),
+                       ("own", "Чья с/с", 78),
+                       ("cb", "Себестоимость б/НДС", 132), ("cs", "Себестоимость с НДС", 132),
+                       ("sb", "Продажа б/НДС", 132), ("ss", "Продажа с НДС", 132),
+                       ("mb", "Маржа б/НДС", 132), ("ms", "Маржа с НДС", 132)],
+                   rows,
+                   ("", "ИТОГО", "", "", K.money(C), K.money(C * k),
+                    K.money(S), K.money(S * k), K.money(res["margin"]), K.money(res["margin_vat"])))
 
     def _norms_tab(self, f, nm):
         rows = [("Источник суммы продажи", K.SELL_LABEL.get(nm.get("sell_source") or "contract", "—"))]

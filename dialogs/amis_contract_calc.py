@@ -341,9 +341,20 @@ def calc(conn, db, cid):
         order = [mode] + [m for m in ("contract", "payments", "spec", "paid") if m != mode]
         for m in order:
             if fs.get(m):
-                sell = fs[m]
-                sell_rows = frows[m]
+                target = fs[m]
                 sell_src = m
+                base = sum(r[5] for r in sell_rows)
+                if sell_rows and base > 0:
+                    kk = target / base
+                    sell_rows = [(o, n, q, pr, pe, v * kk)
+                                 for (o, n, q, pr, pe, v) in sell_rows]
+                elif sell_rows:
+                    each = target / len(sell_rows)
+                    sell_rows = [(o, n, q, pr, pe, each)
+                                 for (o, n, q, pr, pe, v) in sell_rows]
+                else:
+                    sell_rows = frows[m]
+                sell = sum(r[5] for r in sell_rows)
                 break
     costs = []
     amis_sheets = 0.0
@@ -360,12 +371,38 @@ def calc(conn, db, cid):
     it = iterate_sales(sell, C, D, p)
     M = it["margin"]
     share = num(nm.get("amis_share"), 50) / 100.0
+    vec_cost = pc["vector_orders"] + pc["vector_specs"]
+    ami_cost = pc["amis_specs"] + amis_sheets
+
+    def _grp(o):
+        t = str(o or "").lower()
+        return "amis" if ("амис" in t or "amis" in t) else "vector"
+
+    gsum = {"vector": 0.0, "amis": 0.0}
+    gcnt = {"vector": 0, "amis": 0}
+    for r in sell_rows:
+        g = _grp(r[0])
+        gsum[g] += r[5]
+        gcnt[g] += 1
+    alloc = []
+    for own, name, q, pr, pe, v in sell_rows:
+        g = _grp(own)
+        pool = vec_cost if g == "vector" else ami_cost
+        if gsum[g] > 0:
+            c2 = pool * v / gsum[g]
+        elif gcnt[g]:
+            c2 = pool / gcnt[g]
+        else:
+            c2 = 0.0
+        alloc.append({"owner": own, "name": name, "qty": q, "sale": v,
+                      "cost": c2, "margin": v - c2, "group": g})
     return {"contract": ct, "project": project, "norms": nm, "rate": rate, "vat": vat,
             "sell": sell, "sell_rows": sell_rows, "cost_sheets": costs,
             "amis_sheets": amis_sheets, "proj": pc, "cost": C, "delivery": D,
             "sales_pct": p, "it": it, "margin": M, "sales_cost": it["sales_cost"],
             "margin_vat": M * (1 + vat), "sell_vat": sell * (1 + vat),
             "amis_margin": M * (1 + vat) * share, "vector_margin": M * (1 + vat) * (1 - share),
+            "alloc": alloc, "vector_cost": vec_cost, "amis_cost": ami_cost,
             "sell_source": sell_src,
             "sell_source_label": SELL_LABEL.get(sell_src, sell_src),
             "contract_sum": sell * (1 + vat) * share, "contract_net": sell * share,
@@ -402,8 +439,11 @@ def export_xlsx(conn, db, cid, path):
     for c in cs[1]:
         c.font = bold
     k = 1 + res["vat"]
-    for i, (owner, name, q, pr, pe, v) in enumerate(res["sell_rows"], 1):
-        cs.append([i, name, q, owner, 0, 0, round(v, 2), round(v * k, 2), "", ""])
+    for i, a in enumerate(res.get("alloc") or [], 1):
+        cs.append([i, a["name"], a["qty"], a["owner"],
+                   round(a["cost"], 2), round(a["cost"] * k, 2),
+                   round(a["sale"], 2), round(a["sale"] * k, 2),
+                   round(a["margin"], 2), round(a["margin"] * k, 2)])
     cs.append(["", "Расходы на продажу %g%% от маржи" % (res["sales_pct"] * 100), 1, "Вектор",
                round(res["sales_cost"], 2), round(res["sales_cost"] * k, 2), "", "",
                round(-res["sales_cost"], 2), round(-res["sales_cost"] * k, 2)])
@@ -706,3 +746,8 @@ def finance_sums(conn, db, project, rate_date=""):
             rows["spec"].append(("Спецификация", d.get("name") or ("№%s" % d.get("number")),
                                  q, v, 0.0, v))
     return out, rows
+
+
+def money_eur(v):
+    """Сумма в евро."""
+    return "{:,.2f}".format(num(v)).replace(",", " ").replace(".", ",") + " €"
