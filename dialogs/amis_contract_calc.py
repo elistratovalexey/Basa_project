@@ -57,6 +57,10 @@ def ensure(conn):
         id INTEGER PRIMARY KEY AUTOINCREMENT, project_name TEXT UNIQUE NOT NULL,
         rate REAL DEFAULT 0, rate_date TEXT DEFAULT '', first_payment TEXT DEFAULT '',
         norms TEXT DEFAULT '', updated_at TEXT DEFAULT '')""")
+    have = {r[1] for r in conn.execute("PRAGMA table_info(amis_contracts)")}
+    for c in ("doc_num", "doc_date", "doc_path", "doc_params"):
+        if c not in have:
+            conn.execute("ALTER TABLE amis_contracts ADD COLUMN %s TEXT DEFAULT ''" % c)
     conn.execute("""CREATE TABLE IF NOT EXISTS amis_contract_sheets (
         id INTEGER PRIMARY KEY AUTOINCREMENT, contract_id INTEGER NOT NULL,
         name TEXT NOT NULL, pos INTEGER DEFAULT 0, kind TEXT DEFAULT 'cost',
@@ -82,6 +86,7 @@ def new_contract(conn, project):
         for i, n in enumerate(COST_SHEETS):
             add_sheet(conn, cid, n, "cost", {"rows": [], "staff": [], "trip": {}})
         add_sheet(conn, cid, "Нормы", "norms", {})
+        add_sheet(conn, cid, "Договор", "doc", {})
     return cid
 
 
@@ -348,7 +353,9 @@ def calc(conn, db, cid):
             "amis_sheets": amis_sheets, "proj": pc, "cost": C, "delivery": D,
             "sales_pct": p, "it": it, "margin": M, "sales_cost": it["sales_cost"],
             "margin_vat": M * (1 + vat), "sell_vat": sell * (1 + vat),
-            "amis_margin": M * (1 + vat) * share, "vector_margin": M * (1 + vat) * (1 - share)}
+            "amis_margin": M * (1 + vat) * share, "vector_margin": M * (1 + vat) * (1 - share),
+            "contract_sum": sell * (1 + vat) * share, "contract_net": sell * share,
+            "contract_vat": sell * share * vat}
 
 
 # ================= Excel =================
@@ -578,3 +585,37 @@ def import_xlsx(conn, db, path, project):
     add_sheet(conn, cid, "Нормы", "norms", {})
     save_norms(conn, cid, nm)
     return cid
+
+
+def doc_params(conn, cid):
+    """Параметры договора: значения по умолчанию + сохранённые."""
+    try:
+        from dialogs.amis_contract_doc import DEFAULT_DOC
+    except ImportError:
+        from amis_contract_doc import DEFAULT_DOC
+    d = dict(DEFAULT_DOC)
+    r = conn.execute("SELECT doc_num, doc_date, doc_params FROM amis_contracts WHERE id=?",
+                     (cid,)).fetchone()
+    if r:
+        d["num"] = r[0] or ""
+        d["date"] = r[1] or ""
+        try:
+            d.update(json.loads(r[2] or "{}"))
+        except Exception:
+            pass
+    return d
+
+
+def save_doc(conn, cid, num, date, path, params=None):
+    conn.execute("UPDATE amis_contracts SET doc_num=?, doc_date=?, doc_path=?, doc_params=?, "
+                 "updated_at=? WHERE id=?",
+                 (num, date, path, json.dumps(params or {}, ensure_ascii=False),
+                  datetime.now().strftime("%d.%m.%Y %H:%M:%S"), cid))
+    conn.commit()
+
+
+def ensure_doc_sheet(conn, cid):
+    r = conn.execute("SELECT id FROM amis_contract_sheets WHERE contract_id=? AND kind='doc'",
+                     (cid,)).fetchone()
+    if not r:
+        add_sheet(conn, cid, "Договор", "doc", {})

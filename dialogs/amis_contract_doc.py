@@ -1,0 +1,420 @@
+# -*- coding: utf-8 -*-
+"""Договор ВЕКТОР-АМИС: сборка .docx по шаблону и текстовый просмотр."""
+import calendar
+import os
+import zipfile
+from datetime import datetime
+
+MONTHS = ["января", "февраля", "марта", "апреля", "мая", "июня",
+          "июля", "августа", "сентября", "октября", "ноября", "декабря"]
+
+DEFAULT_DOC = {
+    "num": "", "date": "", "city": "Москва",
+    "customer": "Общество с ограниченной ответственностью «ВЕКТОР ГРУПП» (ООО «ВЕКТОР ГРУПП»)",
+    "customer_role": "Заказчик",
+    "customer_sign": "Руководителя отдела автоматизации Кудрявицкого Алексея Евгеньевича",
+    "customer_basis": "Доверенности б/н от 01.09.2025 г.",
+    "contractor": "Общество с ограниченной ответственностью «Производственная Компания "
+                  "«Автоматизация Металлообработка Инжиниринг Сварка» (ООО «ПК «АМИС»)",
+    "contractor_role": "Подрядчик",
+    "contractor_sign": "Ипанова Андрея Владимировича",
+    "contractor_basis": "устава",
+    "rsk": "KUKA KR 70 R2100-2 F",
+    "object": "ООО «ЦЕНТРОТЕХ»",
+    "address": "Свердловская область, ЗАТО г. Новоуральск, ул. Дзержинского, д. 2 "
+               "(1-я промплощадка АО «УЭХК», зд. 1а)",
+    "trainees": 4, "train_days": 5, "test_items": 10, "warranty": 12,
+    "air": 6, "power": 30,
+    "pay_count": 4, "pay_offset": 2, "pay_dates": [],
+    "deadline": "", "spec": [],
+    "req_customer": "ООО «ВЕКТОР ГРУПП»\nИНН 7715777990, КПП 771701001\nОГРН 1097746620300, "
+                    "ОКПО 63673941\nАдрес: 129085, г. Москва, ул. Годовикова, д. 9, стр. 13.15, "
+                    "этаж 1, пом. 1.2\nДля корреспонденции: 127576, а/я 94\n"
+                    "р/с 40702810000190000880\nБанк ВТБ (ПАО) — филиал «Центральный» г. Москва\n"
+                    "к/с 30101810145250000411, БИК 044525411",
+    "req_contractor": "ООО «ПК «АМИС»\nИНН/КПП 9717068672/771701001\nОГРН 1187746546239, "
+                      "ОКПО 28774565\nАдрес: 129085, г. Москва, ул. Годовикова, д. 9, стр. 13, "
+                      "подъезд 13.10, этаж 2, пом. 2.11\nр/с 40702810119800000621\n"
+                      "Банк ВТБ (ПАО) — филиал «Центральный» г. Москва\n"
+                      "к/с 30101810145250000411, БИК 044525411",
+    "sign_customer": "А. Е. Кудрявицкий", "sign_contractor": "А. В. Ипанов",
+}
+
+_ONES = ["", "один", "два", "три", "четыре", "пять", "шесть", "семь", "восемь", "девять",
+         "десять", "одиннадцать", "двенадцать", "тринадцать", "четырнадцать", "пятнадцать",
+         "шестнадцать", "семнадцать", "восемнадцать", "девятнадцать"]
+_TENS = ["", "", "двадцать", "тридцать", "сорок", "пятьдесят", "шестьдесят",
+         "семьдесят", "восемьдесят", "девяносто"]
+_HUND = ["", "сто", "двести", "триста", "четыреста", "пятьсот", "шестьсот",
+         "семьсот", "восемьсот", "девятьсот"]
+
+
+def _triad(n, female=False):
+    out = []
+    if n // 100:
+        out.append(_HUND[n // 100])
+    r = n % 100
+    if r < 20:
+        if r:
+            out.append("одна" if female and r == 1 else "две" if female and r == 2 else _ONES[r])
+    else:
+        out.append(_TENS[r // 10])
+        u = r % 10
+        if u:
+            out.append("одна" if female and u == 1 else "две" if female and u == 2 else _ONES[u])
+    return out
+
+
+def _plural(n, f):
+    n = abs(n) % 100
+    if 11 <= n <= 19:
+        return f[2]
+    d = n % 10
+    return f[0] if d == 1 else f[1] if 2 <= d <= 4 else f[2]
+
+
+def rub_words(v):
+    total = int(round(float(v or 0) * 100))
+    rub, kop = total // 100, total % 100
+    if rub == 0:
+        return "Ноль", 0, kop
+    groups, n = [], rub
+    while n:
+        groups.append(n % 1000)
+        n //= 1000
+    words = []
+    for i in range(len(groups) - 1, -1, -1):
+        g = groups[i]
+        if not g:
+            continue
+        words += _triad(g, female=(i == 1))
+        if i == 1:
+            words.append(_plural(g, ("тысяча", "тысячи", "тысяч")))
+        elif i == 2:
+            words.append(_plural(g, ("миллион", "миллиона", "миллионов")))
+        elif i == 3:
+            words.append(_plural(g, ("миллиард", "миллиарда", "миллиардов")))
+    s = " ".join(words)
+    return (s[0].upper() + s[1:]), rub, kop
+
+
+def money(v):
+    return "{:,.2f}".format(float(v or 0)).replace(",", " ").replace(".", ",") + " ₽"
+
+
+def plain(v):
+    return "{:,.2f}".format(float(v or 0)).replace(",", " ").replace(".", ",")
+
+
+def sum_words(v):
+    w, r, k = rub_words(v)
+    return "%s (%s) руб. %02d копеек" % ("{:,}".format(int(r)).replace(",", " "), w, k)
+
+
+def _pdate(s):
+    for f in ("%d.%m.%Y", "%d.%m.%y", "%d-%m-%y", "%Y-%m-%d"):
+        try:
+            return datetime.strptime(str(s).strip(), f)
+        except (ValueError, TypeError):
+            pass
+    return datetime.now()
+
+
+def pay_schedule(total, pr):
+    n = int(pr.get("pay_count") or 4)
+    dates = [d for d in (pr.get("pay_dates") or []) if str(d).strip()]
+    if len(dates) < n:
+        d = _pdate(pr.get("date"))
+        y, m = d.year, d.month + int(pr.get("pay_offset") or 2)
+        dates = []
+        for i in range(n):
+            yy, mm = y + (m - 1 + i) // 12, (m - 1 + i) % 12 + 1
+            dates.append("%02d.%02d.%04d" % (calendar.monthrange(yy, mm)[1], mm, yy))
+    n = len(dates)
+    total_k = int(round(float(total) * 100))
+    each = total_k // n
+    out = []
+    for i, dt in enumerate(dates):
+        v = each if i < n - 1 else total_k - each * (n - 1)
+        out.append((i + 1, v / 100.0, dt))
+    return out
+
+
+def spec_rows(res, pr):
+    rows = pr.get("spec") or []
+    if rows:
+        return [(r.get("name", ""), float(r.get("qty") or 1), float(r.get("sum") or 0),
+                 r.get("deadline") or pr.get("deadline") or "") for r in rows]
+    share = float(res["norms"].get("amis_share") or 50) / 100.0
+    k = (1 + res["vat"]) * share
+    out = []
+    for own, name, q, prb, pe, v in res["sell_rows"]:
+        q = float(q or 1)
+        out.append((name.replace("\n", " "), q, v * k, pr.get("deadline") or ""))
+    return out
+
+
+def blocks(res, pr):
+    """Единое описание документа: из него собирается и .docx, и текстовый просмотр."""
+    total = float(pr.get("sum") or res.get("contract_sum") or 0)
+    vat_pct = res["vat"] * 100
+    vat_sum = total - total / (1 + res["vat"]) if res["vat"] else 0.0
+    d = _pdate(pr.get("date"))
+    datestr = "«%02d» %s %d г." % (d.day, MONTHS[d.month - 1], d.year)
+    num = pr.get("num") or "б/н"
+    B = [("h1", "ДОГОВОР № %s" % num),
+         ("table", [[pr.get("city", "Москва"), datestr]], [4200, 5300]),
+         ("p", "%s, именуемое в дальнейшем «%s», в лице %s, действующего на основании %s, "
+               "с одной стороны, и %s, именуемое в дальнейшем «%s», в лице %s, действующего "
+               "на основании %s, с другой стороны, именуемые в дальнейшем «Стороны», "
+               "заключили настоящий Договор о нижеследующем:" % (
+                   pr["customer"], pr["customer_role"], pr["customer_sign"], pr["customer_basis"],
+                   pr["contractor"], pr["contractor_role"], pr["contractor_sign"], pr["contractor_basis"])),
+         ("h2", "1. ПРЕДМЕТ ДОГОВОРА"),
+         ("p", "1.1. В рамках настоящего Договора Подрядчик обязуется:"),
+         ("p", "— изготовить и передать Заказчику специализированное оборудование, полный перечень "
+               "которого указан в Приложении № 1 к настоящему Договору (далее — «Продукция»);"),
+         ("p", "— выполнить комплекс работ по интеграции, монтажу и пуско-наладке для "
+               "роботизированного комплекса %s, перечень и стоимость которых указаны в "
+               "Приложении № 1 к Договору (далее — «Работы»)." % pr["rsk"]),
+         ("p", "1.2. Заказчик обязуется принять Продукцию, Работы и Инструктаж и оплатить их "
+               "в порядке и сроки, предусмотренные настоящим Договором."),
+         ("p", "1.3. Сроки выполнения Работ согласованы Сторонами и указаны в Приложении № 1 "
+               "к настоящему Договору."),
+         ("h2", "2. СТОИМОСТЬ ДОГОВОРА И ПОРЯДОК ОПЛАТЫ"),
+         ("p", "2.1. Общая сумма настоящего Договора составляет %s, в том числе НДС %g%% "
+               "в размере %s." % (sum_words(total), vat_pct, sum_words(vat_sum))),
+         ("p", "2.2. Оплата стоимости Договора производится Заказчиком в соответствии "
+               "со следующим Графиком платежей:")]
+    sch = [["№ платежа", "Сумма платежа руб., в т.ч. НДС %g%%" % vat_pct, "Сроки оплаты"]]
+    for i, v, dt in pay_schedule(total, pr):
+        sch.append([str(i) + ".", money(v), "до %s года" % dt])
+    sch.append(["ИТОГО:", money(total), ""])
+    sch.append(["в т.ч. НДС %g%%" % vat_pct, money(vat_sum), ""])
+    B.append(("table", sch, [1400, 4600, 3500], True))
+    B += [("p", "2.2.1. Оплата производится в рублях Российской Федерации путём перечисления "
+                "денежных средств на расчётный счёт Подрядчика. Датой оплаты считается дата "
+                "поступления денежных средств на расчётный счёт Подрядчика."),
+          ("h2", "3. ОБЯЗАТЕЛЬСТВА СТОРОН"),
+          ("p", "3.1. Подрядчик обязан:"),
+          ("p", "3.1.1. Своевременно предупредить Заказчика о возникновении необходимости в "
+                "выполнении дополнительных работ и в связи с этим в существенном повышении цены "
+                "Договора. Если Заказчик не согласен на превышение цены Договора, он вправе "
+                "отказаться от Договора. Подрядчик, своевременно не предупредивший Заказчика, "
+                "обязан выполнить Договор по цене, согласованной в Приложении № 1."),
+          ("p", "3.1.2. В порядке и сроки, предусмотренные настоящим Договором, выполнить Работы."),
+          ("p", "3.2. Заказчик обязан:"),
+          ("p", "3.2.1. Принять Работы, выполненные Подрядчиком."),
+          ("p", "3.2.2. Оказывать Подрядчику содействие в выполнении работы. При неисполнении "
+                "этой обязанности Подрядчик вправе требовать возмещения убытков, включая "
+                "дополнительные издержки, вызванные простоем, либо перенесения сроков, "
+                "либо увеличения согласованной цены работы."),
+          ("p", "3.2.3. Обеспечить доступ специалистов Подрядчика к РСК."),
+          ("p", "3.3. Заказчик имеет право:"),
+          ("p", "3.3.1. Отказаться от исполнения Договора и потребовать возмещения убытков, "
+                "если Подрядчик не приступает своевременно к исполнению или выполняет работу "
+                "настолько медленно, что окончание её к сроку становится явно невозможным."),
+          ("p", "3.3.2. Назначить Подрядчику разумный срок для устранения недостатков, если "
+                "во время выполнения работы станет очевидным, что она не будет выполнена "
+                "надлежащим образом."),
+          ("h2", "4. ПОРЯДОК ВЫПОЛНЕНИЯ И СДАЧИ-ПРИЁМКИ РАБОТ"),
+          ("p", "4.1. Работы выполняются на территории %s по адресу: %s." % (pr["object"], pr["address"])),
+          ("p", "4.2. Подрядчик приступает к выполнению Работ в сроки, согласованные Сторонами, "
+                "на основании письменного подтверждения Заказчика о готовности принять "
+                "специалистов Подрядчика по адресу, указанному в п. 4.1."),
+          ("p", "4.3. Перед началом выполнения Работ Заказчик обязан передать Подрядчику "
+                "комплектующие РСК в производство работ."),
+          ("p", "4.4. Установка РСК осуществляется на подготовленную монтажную площадку и "
+                "включает: сборку РСК на монтажной площадке; прокладку необходимых для "
+                "подключения кабелей; крепление РСК на монтажной площадке."),
+          ("p", "4.5. Пуско-наладка РСК включает наладку для безаварийной работы и тестирование "
+                "и производится специалистами Подрядчика после завершения работ по установке."),
+          ("p", "4.5.3. Для проведения пуско-наладки Заказчик обязан обеспечить подачу воздуха "
+                "под давлением %g атм и подключение РСК к электросети %g кВт. При необходимости "
+                "по запросу Подрядчика Заказчик предоставляет дополнительные заготовки изделий."
+                % (float(pr["air"]), float(pr["power"]))),
+          ("p", "4.6.1. Подрядчик обязуется провести инструктаж по эксплуатации РСК — %d человек "
+                "в течение %d рабочих дней, входящих в срок ПНР."
+                % (int(pr["trainees"]), int(pr["train_days"]))),
+          ("p", "4.6.2. Лица, проходящие инструктаж, назначаются Заказчиком и на время "
+                "проведения инструктажа освобождаются от должностных обязанностей."),
+          ("p", "4.6.3. Инструктаж включает: ознакомление с составом, техническими "
+                "возможностями и условиями эксплуатации; с техникой безопасности; с работой "
+                "Оборудования; основы программирования."),
+          ("p", "4.6.4. Инструктаж проводится непосредственно в ходе пуско-наладки РСК."),
+          ("p", "4.7.1. По завершении Работ Стороны производят конечное тестирование "
+                "Оборудования — зачистку изделия Заказчика с помощью Оборудования и оснастки "
+                "для зачистки %d изделий." % int(pr["test_items"])),
+          ("p", "4.7.2. По результатам проверки Стороны подписывают Акт сдачи-приёмки работ."),
+          ("p", "4.7.3. Выявленные при тестировании неисправности отмечаются в Акте и "
+                "устраняются Подрядчиком в согласованный Сторонами срок."),
+          ("h2", "5. КАЧЕСТВО, ГАРАНТИИ И ОТВЕТСТВЕННОСТЬ СТОРОН"),
+          ("p", "5.1. Подрядчик гарантирует выполнение Работ в сроки, установленные Договором."),
+          ("p", "5.2. Гарантийный срок на Продукцию и Работы составляет %d месяцев."
+                % int(pr["warranty"])),
+          ("h2", "6. ФОРС-МАЖОРНЫЕ ОБСТОЯТЕЛЬСТВА"),
+          ("p", "6.1. Стороны освобождаются от ответственности за полное или частичное "
+                "неисполнение обязательств, если оно явилось следствием обстоятельств "
+                "непреодолимой силы. Срок исполнения отодвигается соразмерно времени "
+                "действия таких обстоятельств."),
+          ("p", "6.2. Сторона, для которой создались такие обстоятельства, должна письменно "
+                "известить другую сторону не позднее 5 дней после их наступления."),
+          ("h2", "7. ПОРЯДОК РАЗРЕШЕНИЯ СПОРОВ"),
+          ("p", "7.1. Все споры и разногласия, которые не удалось разрешить путём переговоров, "
+                "подлежат передаче в Арбитражный суд по месту нахождения истца."),
+          ("h2", "8. СРОКИ ДЕЙСТВИЯ ДОГОВОРА. ПРОЧИЕ УСЛОВИЯ"),
+          ("p", "8.1. Договор вступает в силу с момента подписания и действует до полного "
+                "исполнения Сторонами обязательств."),
+          ("p", "8.2. Ни одна из сторон не может передавать свои права и обязанности третьим "
+                "лицам без письменного согласия другой стороны."),
+          ("p", "8.3. Изменения и дополнения действительны, если совершены в письменной форме "
+                "и подписаны уполномоченными представителями обеих сторон."),
+          ("p", "8.4. Договор составлен в 2 экземплярах, имеющих одинаковую юридическую силу."),
+          ("p", "8.5. При изменении реквизитов сторона обязана оповестить другую сторону "
+                "в течение трёх дней."),
+          ("h2", "9. ЮРИДИЧЕСКИЕ АДРЕСА И РЕКВИЗИТЫ СТОРОН"),
+          ("table", [["Заказчик:\n" + pr["req_customer"] + "\n\n________________ " + pr["sign_customer"],
+                      "Подрядчик:\n" + pr["req_contractor"] + "\n\n________________ " + pr["sign_contractor"]]],
+           [4750, 4750]),
+          ("pagebreak", ""),
+          ("h1", "Приложение № 1"),
+          ("p", "к Договору № %s от %s" % (num, datestr)),
+          ("h2", "СПЕЦИФИКАЦИЯ ПРОДУКЦИИ И РАБОТ"),
+          ("table", [[pr.get("city", "Москва"), datestr]], [4200, 5300]),
+          ("p", "Заказчик: ООО «ВЕКТОР ГРУПП»    Подрядчик: ООО «ПК «АМИС»")]
+    sp = [["Наименование", "Кол-во", "Цена руб. с НДС", "Стоимость руб. с НДС",
+           "Срок изготовления / окончания работ"]]
+    tot = 0.0
+    for name, q, s, dl in spec_rows(res, pr):
+        tot += s
+        sp.append([name, ("%g" % q), money(s / q if q else s), money(s), dl])
+    sp.append(["Итого:", "", "", money(tot), ""])
+    sp.append(["в том числе НДС %g%%" % vat_pct, "", "",
+               money(tot - tot / (1 + res["vat"]) if res["vat"] else 0), ""])
+    B.append(("table", sp, [3600, 800, 1700, 1700, 1700], True))
+    B += [("h2", "ПОДПИСИ СТОРОН"),
+          ("table", [["ЗАКАЗЧИК: ООО «ВЕКТОР ГРУПП»\nРуководитель отдела автоматизации\n\n"
+                      "________________ " + pr["sign_customer"],
+                      "ПОДРЯДЧИК: ООО «ПК «АМИС»\nГенеральный директор\n\n"
+                      "________________ " + pr["sign_contractor"]]], [4750, 4750])]
+    return B
+
+
+def to_text(B):
+    out = []
+    for b in B:
+        kind = b[0]
+        if kind == "pagebreak":
+            out.append("\n" + "─" * 70 + "\n")
+        elif kind in ("h1", "h2"):
+            out.append(("\n" if kind == "h1" else "") + b[1].upper() + "\n")
+        elif kind == "p":
+            out.append(b[1])
+        elif kind == "table":
+            for row in b[1]:
+                out.append(" | ".join(str(c).replace("\n", " / ") for c in row))
+            out.append("")
+    return "\n".join(out)
+
+
+WNS = ('xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" '
+       'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"')
+
+
+def _esc(s):
+    return (str("" if s is None else s).replace("&", "&amp;").replace("<", "&lt;")
+            .replace(">", "&gt;").replace('"', "&quot;"))
+
+
+def _run(text, bold=False, size=21):
+    rpr = '<w:rPr><w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman" w:cs="Times New Roman"/>'
+    if bold:
+        rpr += "<w:b/>"
+    rpr += '<w:sz w:val="%d"/><w:szCs w:val="%d"/></w:rPr>' % (size, size)
+    out = ""
+    for i, t in enumerate(str(text).split("\n")):
+        if i:
+            out += "<w:br/>"
+        out += '<w:t xml:space="preserve">%s</w:t>' % _esc(t)
+    return "<w:r>%s%s</w:r>" % (rpr, out)
+
+
+def _para(text="", bold=False, size=21, align=None, before=0, after=60):
+    ppr = "<w:pPr>"
+    if align:
+        ppr += '<w:jc w:val="%s"/>' % align
+    ppr += '<w:spacing w:before="%d" w:after="%d" w:line="240" w:lineRule="auto"/></w:pPr>' % (before, after)
+    return "<w:p>%s%s</w:p>" % (ppr, _run(text, bold, size) if text != "" else "")
+
+
+def _tbl(rows, widths, header=False):
+    grid = "".join('<w:gridCol w:w="%d"/>' % w for w in widths)
+    borders = "<w:tblBorders>" + "".join(
+        '<w:%s w:val="single" w:sz="6" w:space="0" w:color="808080"/>' % k
+        for k in ("top", "left", "bottom", "right", "insideH", "insideV")) + "</w:tblBorders>"
+    pr = '<w:tblPr><w:tblW w:w="0" w:type="auto"/>%s<w:tblLayout w:type="fixed"/></w:tblPr>' % borders
+    trs = ""
+    for ri, row in enumerate(rows):
+        tcs = ""
+        for ci, v in enumerate(row):
+            w = widths[ci] if ci < len(widths) else widths[-1]
+            hd = header and ri == 0
+            tcpr = '<w:tcPr><w:tcW w:w="%d" w:type="dxa"/>' % w
+            if hd:
+                tcpr += '<w:shd w:val="clear" w:color="auto" w:fill="EFEFEF"/>'
+            tcpr += '<w:vAlign w:val="center"/></w:tcPr>'
+            tcs += "<w:tc>%s%s</w:tc>" % (tcpr, _para(v, bold=hd, size=19,
+                                                      align="center" if hd else None, after=20))
+        trs += "<w:tr>%s</w:tr>" % tcs
+    return "<w:tbl>%s%s%s</w:tbl>" % (pr, grid, trs)
+
+
+def to_docx(path, B):
+    body = []
+    for b in B:
+        k = b[0]
+        if k == "h1":
+            body.append(_para(b[1], bold=True, size=28, align="center", before=120, after=160))
+        elif k == "h2":
+            body.append(_para(b[1], bold=True, size=22, align="center", before=160, after=100))
+        elif k == "p":
+            body.append(_para(b[1], size=21, align="both"))
+        elif k == "table":
+            body.append(_tbl(b[1], b[2], header=(len(b) > 3 and b[3])))
+            body.append(_para("", after=60))
+        elif k == "pagebreak":
+            body.append('<w:p><w:r><w:br w:type="page"/></w:r></w:p>')
+    sect = ('<w:sectPr><w:pgSz w:w="11906" w:h="16838"/>'
+            '<w:pgMar w:top="850" w:right="700" w:bottom="850" w:left="1134" '
+            'w:header="708" w:footer="708" w:gutter="0"/></w:sectPr>')
+    doc = ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+           '<w:document %s><w:body>%s%s</w:body></w:document>' % (WNS, "".join(body), sect))
+    ct = ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+          '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+          '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+          '<Default Extension="xml" ContentType="application/xml"/>'
+          '<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>'
+          '<Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/>'
+          '</Types>')
+    rels = ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>'
+            '</Relationships>')
+    drels = ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+             '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+             '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>'
+             '</Relationships>')
+    styles = ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+              '<w:styles %s><w:docDefaults><w:rPrDefault><w:rPr>'
+              '<w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman"/>'
+              '<w:sz w:val="21"/></w:rPr></w:rPrDefault></w:docDefaults>'
+              '<w:style w:type="paragraph" w:default="1" w:styleId="Normal">'
+              '<w:name w:val="Normal"/><w:qFormat/></w:style></w:styles>' % WNS)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
+        z.writestr("[Content_Types].xml", ct)
+        z.writestr("_rels/.rels", rels)
+        z.writestr("word/document.xml", doc)
+        z.writestr("word/_rels/document.xml.rels", drels)
+        z.writestr("word/styles.xml", styles)
+    return path

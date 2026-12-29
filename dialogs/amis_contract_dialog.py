@@ -1,6 +1,11 @@
 # -*- coding: utf-8 -*-
 """Договор АМИС: таблица договоров + вкладки листов, галочки расчёта, настройки, Excel."""
 import os
+try:
+    import config as cfg
+except Exception:
+    cfg = None
+from datetime import datetime
 import tkinter as tk
 from tkinter import ttk, messagebox, filedialog, simpledialog
 
@@ -29,7 +34,8 @@ class AmisContractDialog(tk.Toplevel):
         bar = ttk.Frame(self, padding=(10, 8)); bar.pack(fill="x")
         for t, c in (("Добавить договор", self.add), ("Удалить", self.delete),
                      ("Пересчитать", self.reload), ("Курс ЦБ по 1-му платежу", self.fix_rate),
-                     ("Настройки", self.settings), ("Импорт из Excel", self.do_import),
+                     ("Настройки", self.settings), ("Создать договор", self.make_doc),
+                     ("Импорт из Excel", self.do_import),
                      ("Экспорт в Excel", self.do_export)):
             ttk.Button(bar, text=t, command=c).pack(side=tk.LEFT, padx=3)
         self.lbl = ttk.Label(bar, text="", foreground="#0a58ca"); self.lbl.pack(side=tk.RIGHT)
@@ -218,6 +224,8 @@ class AmisContractDialog(tk.Toplevel):
                 self._calc_tab(f, res)
             elif sh["kind"] == "norms":
                 self._norms_tab(f, nm)
+            elif sh["kind"] == "doc":
+                self._doc_tab(f, sh, res)
             else:
                 self._cost_tab(f, sh, nm)
         self.detail.config(text=(
@@ -529,3 +537,144 @@ class AmisContractDialog(tk.Toplevel):
                 os.startfile(p)
             except Exception:
                 pass
+
+    # ================= договор Word =================
+    def _doc_tab(self, f, sh, res):
+        import json as _json
+        ct = res["contract"]
+        head = ttk.Frame(f); head.pack(fill="x")
+        ttk.Label(head, text="Договор № %s от %s" % (ct.get("doc_num") or "—",
+                                                    ct.get("doc_date") or "—"),
+                  font=("Arial", 11, "bold")).pack(side=tk.LEFT, padx=4)
+        ttk.Label(head, foreground="#0a58ca",
+                  text="Сумма договора с АМИС: %s (НДС %g%%)" % (
+                      K.money(res.get("contract_sum")), res["vat"] * 100)).pack(side=tk.LEFT, padx=16)
+        path = ct.get("doc_path") or ""
+        ttk.Label(f, text=("Файл: " + path) if path else "Файл ещё не создан — нажмите «Создать договор»",
+                  foreground="#666").pack(anchor="w", pady=(2, 4))
+        wrap = ttk.Frame(f); wrap.pack(fill="both", expand=True)
+        txt = tk.Text(wrap, wrap=tk.WORD, height=22)
+        vs = ttk.Scrollbar(wrap, orient=tk.VERTICAL, command=txt.yview)
+        txt.configure(yscroll=vs.set)
+        txt.pack(side=tk.LEFT, fill="both", expand=True)
+        vs.pack(side=tk.RIGHT, fill="y")
+        try:
+            from dialogs import amis_contract_doc as D
+            pr = K.doc_params(self.conn, self._cid)
+            pr["sum"] = res.get("contract_sum")
+            txt.insert("1.0", D.to_text(D.blocks(res, pr)))
+        except Exception as e:
+            txt.insert("1.0", "Не удалось построить текст договора: %s" % e)
+        txt.config(state="disabled")
+        bar = ttk.Frame(f); bar.pack(fill="x", pady=(6, 0))
+        ttk.Button(bar, text="Создать / пересоздать договор", command=self.make_doc).pack(side=tk.LEFT, padx=3)
+        ttk.Button(bar, text="Открыть в Word", command=self.open_doc).pack(side=tk.LEFT, padx=3)
+        ttk.Button(bar, text="Параметры договора", command=self.doc_params).pack(side=tk.LEFT, padx=3)
+
+    def make_doc(self):
+        if not self._cid:
+            messagebox.showwarning("Внимание", "Выберите договор в таблице", parent=self)
+            return
+        from dialogs import amis_contract_doc as D
+        K.ensure_doc_sheet(self.conn, self._cid)
+        res = K.calc(self.conn, self.db, self._cid)
+        pr = K.doc_params(self.conn, self._cid)
+        w = tk.Toplevel(self)
+        w.title("Реквизиты договора")
+        w.geometry("460x230")
+        w.transient(self)
+        ttk.Label(w, text="Номер договора:").grid(row=0, column=0, sticky="w", padx=12, pady=(14, 4))
+        e_num = ttk.Entry(w, width=24)
+        e_num.grid(row=0, column=1, sticky="w", pady=(14, 4))
+        e_num.insert(0, pr.get("num") or "")
+        ttk.Label(w, text="Дата договора:").grid(row=1, column=0, sticky="w", padx=12, pady=4)
+        try:
+            from dialogs.date_entry import DateEntry
+            e_date = DateEntry(w, width=14)
+        except Exception:
+            e_date = ttk.Entry(w, width=16)
+        e_date.delete(0, tk.END)
+        e_date.insert(0, K.pdate(pr.get("date")) or datetime.now().strftime("%d.%m.%Y"))
+        e_date.grid(row=1, column=1, sticky="w", pady=4)
+        ttk.Label(w, text="Платежей в графике:").grid(row=2, column=0, sticky="w", padx=12, pady=4)
+        e_cnt = ttk.Entry(w, width=8)
+        e_cnt.grid(row=2, column=1, sticky="w", pady=4)
+        e_cnt.insert(0, str(pr.get("pay_count") or 4))
+        ttk.Label(w, foreground="#666", justify="left",
+                  text="Сумма берётся из расчёта: продажа с НДС × доля АМИС.\n"
+                       "Сроки платежей — конец месяца, начиная со смещения в параметрах."
+                  ).grid(row=3, column=0, columnspan=2, sticky="w", padx=12, pady=(8, 0))
+
+        def ok(ev=None):
+            num = e_num.get().strip()
+            date = K.pdate(e_date.get())
+            if not num:
+                messagebox.showwarning("Номер", "Укажите номер договора", parent=w)
+                return
+            pr["num"], pr["date"] = num, date
+            pr["pay_count"] = int(K.num(e_cnt.get(), 4)) or 4
+            pr["sum"] = res.get("contract_sum")
+            try:
+                base = str(cfg.DATA_DIR)
+            except Exception:
+                base = os.path.dirname(str(getattr(self.db, "db_path", ".")))
+            safe = "".join(ch if ch.isalnum() or ch in " -_" else "_" for ch in res["project"])
+            path = os.path.join(base, "contracts", safe,
+                                "Договор_%s.docx" % num.replace("/", "-"))
+            try:
+                D.to_docx(path, D.blocks(res, pr))
+            except Exception as e:
+                messagebox.showerror("Договор", str(e), parent=w)
+                return
+            K.save_doc(self.conn, self._cid, num, date, path, pr)
+            w.destroy()
+            self.reload()
+            if messagebox.askyesno("Договор создан",
+                                   "Сохранено:\n%s\n\nОткрыть в Word?" % path, parent=self):
+                try:
+                    os.startfile(path)
+                except Exception:
+                    pass
+        b = ttk.Frame(w, padding=10)
+        b.grid(row=4, column=0, columnspan=2)
+        ttk.Button(b, text="Создать", command=ok).pack(side=tk.LEFT, padx=4)
+        ttk.Button(b, text="Отмена", command=w.destroy).pack(side=tk.LEFT, padx=4)
+        w.bind("<Return>", ok)
+        w.bind("<Escape>", lambda e: w.destroy())
+        w.grid_columnconfigure(1, weight=1)
+        e_num.focus_set()
+        w.grab_set()
+
+    def open_doc(self):
+        if not self._cid:
+            return
+        r = self.conn.execute("SELECT doc_path FROM amis_contracts WHERE id=?", (self._cid,)).fetchone()
+        p = (r[0] if r else "") or ""
+        if not p or not os.path.exists(p):
+            messagebox.showinfo("Договор", "Файл ещё не создан. Нажмите «Создать договор».", parent=self)
+            return
+        try:
+            os.startfile(p)
+        except Exception as e:
+            messagebox.showerror("Открыть", str(e), parent=self)
+
+    def doc_params(self):
+        if not self._cid:
+            return
+        pr = K.doc_params(self.conn, self._cid)
+        fields = [("city", "Город"), ("rsk", "Модель РСК"), ("object", "Объект (заказчик работ)"),
+                  ("address", "Адрес выполнения работ"), ("trainees", "Инструктаж, человек"),
+                  ("train_days", "Инструктаж, рабочих дней"), ("test_items", "Изделий на тестировании"),
+                  ("warranty", "Гарантия, месяцев"), ("air", "Давление воздуха, атм"),
+                  ("power", "Мощность электросети, кВт"), ("pay_count", "Платежей в графике"),
+                  ("pay_offset", "Смещение первого платежа, мес."), ("deadline", "Срок по спецификации")]
+        vals = {k: pr.get(k) for k, _ in fields}
+
+        def ok(v):
+            d = dict(pr)
+            for k, _ in fields:
+                d[k] = v[k] if k in ("city", "rsk", "object", "address", "deadline") else K.num(v[k])
+            self.conn.execute("UPDATE amis_contracts SET doc_params=? WHERE id=?",
+                              (__import__("json").dumps(d, ensure_ascii=False), self._cid))
+            self.conn.commit()
+        self._row_form("Параметры договора", fields, vals, ok)
