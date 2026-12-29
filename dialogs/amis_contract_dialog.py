@@ -91,17 +91,87 @@ class AmisContractDialog(tk.Toplevel):
         self._cid = int(s[0]) if s else None
         self.build_sheets()
 
-    def add(self):
-        names = []
+    def _project_names(self):
+        """Список существующих проектов."""
         try:
-            names = [r[0] for r in self.conn.execute("SELECT name FROM projects ORDER BY name")]
+            return [r[0] for r in self.conn.execute("SELECT name FROM projects ORDER BY name")]
         except Exception:
             pass
-        p = self.project or (names[0] if names else "")
-        v = simpledialog.askstring("Договор АМИС", "Проект:", initialvalue=p, parent=self)
-        if not v:
+        try:
+            return [p["name"] for p in self.db.get_all_projects("name")]
+        except Exception:
+            return []
+
+    def _pick_project(self, title="Договор АМИС", allow_existing=True):
+        """Выбор проекта из списка; показывает, есть ли уже договор."""
+        names = self._project_names()
+        if not names:
+            messagebox.showwarning("Проекты",
+                                   "В базе нет проектов.\nСначала создайте проект на главном экране.",
+                                   parent=self)
+            return None
+        try:
+            have = {r[0]: r[1] for r in self.conn.execute(
+                "SELECT project_name, id FROM amis_contracts")}
+        except Exception:
+            have = {}
+        free = [n for n in names if n not in have]
+        w = tk.Toplevel(self)
+        w.title(title)
+        w.geometry("480x200")
+        w.transient(self)
+        ttk.Label(w, text="Проект:").pack(anchor="w", padx=12, pady=(12, 2))
+        cb = ttk.Combobox(w, values=names, state="readonly", width=50)
+        cb.pack(fill="x", padx=12)
+        pref = self.project if self.project in names else ""
+        if not allow_existing:
+            pref = pref if pref in free else (free[0] if free else "")
+        cb.set(pref or names[0])
+        info = ttk.Label(w, text="", justify="left")
+        info.pack(anchor="w", padx=12, pady=(8, 0))
+
+        def upd(e=None):
+            n = cb.get()
+            if n in have:
+                info.config(foreground="#b8860b",
+                            text="Договор уже есть — будет открыт" if allow_existing
+                                 else "Договор уже есть — выберите другой проект")
+            else:
+                info.config(foreground="#198754", text="Будет создан новый договор")
+        cb.bind("<<ComboboxSelected>>", upd)
+        upd()
+        ttk.Label(w, foreground="#666",
+                  text="проектов: %d · с договором: %d" % (len(names), len(have))
+                  ).pack(anchor="w", padx=12, pady=(4, 0))
+        res = {"v": None}
+
+        def ok(ev=None):
+            v = cb.get().strip()
+            if not v:
+                return
+            if not allow_existing and v in have:
+                messagebox.showinfo("Договор", "Для проекта «%s» договор уже есть." % v, parent=w)
+                return
+            res["v"] = v
+            w.destroy()
+        b = ttk.Frame(w, padding=10)
+        b.pack(fill="x")
+        ttk.Button(b, text="OK", command=ok).pack(side=tk.LEFT, padx=4)
+        ttk.Button(b, text="Отмена", command=w.destroy).pack(side=tk.LEFT, padx=4)
+        w.bind("<Return>", ok)
+        w.bind("<Escape>", lambda e: w.destroy())
+        cb.focus_set()
+        w.grab_set()
+        self.wait_window(w)
+        return res["v"]
+
+    def add(self):
+        p = self._pick_project("Новый договор АМИС", allow_existing=False)
+        if not p:
             return
-        self._cid = K.new_contract(self.conn, v.strip())
+        row = self.conn.execute("SELECT id FROM amis_contracts WHERE project_name=?",
+                                (p,)).fetchone()
+        self._cid = row[0] if row else K.new_contract(self.conn, p)
         self.reload()
 
     def delete(self):
@@ -431,7 +501,7 @@ class AmisContractDialog(tk.Toplevel):
                                        filetypes=[("Excel", "*.xlsx *.xlsm")])
         if not p:
             return
-        proj = self.project or simpledialog.askstring("Проект", "Проект договора:", parent=self)
+        proj = self._pick_project("Проект для импорта", allow_existing=True)
         if not proj:
             return
         try:
