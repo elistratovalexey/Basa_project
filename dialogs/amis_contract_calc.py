@@ -331,7 +331,7 @@ def calc(conn, db, cid):
         q = num(row.get("qty"), 1)
         pr = num(row.get("price_rub"))
         pe = num(row.get("price_eur"))
-        v = q * (pr + pe * rate)
+        v = q * (pr if pr > 0 else pe * rate)
         sell += v
         sell_rows.append((row.get("owner") or "Вектор", row.get("name") or "", q, pr, pe, v))
     sell_src = "input"

@@ -315,7 +315,9 @@ class AmisContractDialog(tk.Toplevel):
         tot = 0.0
         for r in d.get("rows") or []:
             q = K.num(r.get("qty"), 1)
-            v = q * (K.num(r.get("price_rub")) + K.num(r.get("price_eur")) * rate)
+            _pr = K.num(r.get("price_rub"))
+            _pe = K.num(r.get("price_eur"))
+            v = q * (_pr if _pr > 0 else _pe * rate)
             tot += v
             rows.append((r.get("owner") or "", r.get("name") or "", q,
                          K.money(r.get("price_rub")), K.money(r.get("price_eur")), K.money(v)))
@@ -376,23 +378,60 @@ class AmisContractDialog(tk.Toplevel):
         ttk.Button(bar, text="Настройки", command=self.settings).pack(side=tk.LEFT, padx=3)
 
     # ---------- редактирование строк ----------
-    def _row_form(self, title, fields, values, on_ok):
-        w = tk.Toplevel(self); w.title(title); w.geometry("520x%d" % (60 + 34 * len(fields)))
+    def _row_form(self, title, fields, values, on_ok, combos=None, links=None, hint=""):
+        combos = combos or {}
+        links = links or []
+        w = tk.Toplevel(self)
+        w.title(title)
+        w.geometry("580x%d" % (80 + 34 * len(fields) + (26 if hint else 0)))
         w.transient(self)
         ents = {}
         for i, (k, lab) in enumerate(fields):
             ttk.Label(w, text=lab + ":").grid(row=i, column=0, sticky="w", padx=10, pady=4)
-            e = ttk.Entry(w, width=44); e.grid(row=i, column=1, sticky="ew", padx=8)
-            e.insert(0, str(values.get(k, "")))
+            if k in combos:
+                e = ttk.Combobox(w, values=combos[k], width=42)
+                cur = str(values.get(k, "") or "")
+                e.set(cur if cur in combos[k] else combos[k][0])
+            else:
+                e = ttk.Entry(w, width=44)
+                e.insert(0, str(values.get(k, "")))
+            e.grid(row=i, column=1, sticky="ew", padx=8)
             ents[k] = e
         w.grid_columnconfigure(1, weight=1)
+        busy = {"on": False}
 
-        def ok():
+        def _fmt(v):
+            t = ("%.2f" % v)
+            return t.rstrip("0").rstrip(".") if "." in t else t
+
+        for src, dst, factor in links:
+            def recalc(ev=None, s=src, d=dst, f=factor):
+                if busy["on"]:
+                    return
+                busy["on"] = True
+                try:
+                    v = K.num(ents[s].get())
+                    ents[d].delete(0, tk.END)
+                    if v:
+                        ents[d].insert(0, _fmt(v * f))
+                finally:
+                    busy["on"] = False
+            ents[src].bind("<KeyRelease>", recalc, add="+")
+            ents[src].bind("<FocusOut>", recalc, add="+")
+
+        def ok(ev=None):
             on_ok({k: e.get().strip() for k, e in ents.items()})
             w.destroy()
             self.reload()
-        ttk.Button(w, text="Сохранить", command=ok).grid(row=len(fields), column=0, columnspan=2, pady=10)
-        w.bind("<Return>", lambda e: ok()); w.bind("<Escape>", lambda e: w.destroy())
+        row = len(fields)
+        if hint:
+            ttk.Label(w, text=hint, foreground="#0a58ca", wraplength=540,
+                      justify="left").grid(row=row, column=0, columnspan=2,
+                                           sticky="w", padx=10, pady=(6, 0))
+            row += 1
+        ttk.Button(w, text="Сохранить", command=ok).grid(row=row, column=0, columnspan=2, pady=10)
+        w.bind("<Return>", ok)
+        w.bind("<Escape>", lambda e: w.destroy())
         w.grab_set()
 
     def _edit_input(self, sh, tv):
@@ -416,9 +455,16 @@ class AmisContractDialog(tk.Toplevel):
                 rows[idx] = r
             d["rows"] = rows
             K.save_sheet(self.conn, sh["id"], d)
+        r = self.conn.execute("SELECT rate FROM amis_contracts WHERE id=?",
+                              (self._cid,)).fetchone()
+        rate = K.num(r[0] if r else 0) or 87.6
         self._row_form("Позиция продажи", [("owner", "Чье"), ("name", "Наименование"),
                                           ("qty", "Кол-во"), ("price_rub", "Цена ₽ б/НДС"),
-                                          ("price_eur", "Цена € б/НДС")], vals, ok)
+                                          ("price_eur", "Цена € б/НДС")], vals, ok,
+                       combos={"owner": ["Вектор", "АМИС"]},
+                       links=[("price_eur", "price_rub", rate)],
+                       hint="Курс из договора: 1 € = %.4f ₽. Ввод цены в € пересчитывает цену в ₽. "
+                            "В сумму идёт рублёвая цена (евро — только если рублей нет)." % rate)
 
     def _edit_cost(self, sh, tv):
         d = K.sheet_data(sh)
