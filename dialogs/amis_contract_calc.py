@@ -751,3 +751,50 @@ def finance_sums(conn, db, project, rate_date=""):
 def money_eur(v):
     """Сумма в евро."""
     return "{:,.2f}".format(num(v)).replace(",", " ").replace(".", ",") + " €"
+
+
+COST_SEED = ["Конструкторские работы", "Металл(с резкой и гибкой)", "Покраска/покрытие",
+             "Расходы на персонал", "Закупки", "Система крепежа гофры", "Барьеры+Замок",
+             "Расходники", "Фрезы", "Забор", "Расходные материалы", "Обучение",
+             "Написание 1 программы", "Кронштейны", "Интеграция"]
+
+
+def _cost_ensure(conn):
+    conn.execute("""CREATE TABLE IF NOT EXISTS amis_cost_items (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT UNIQUE NOT NULL,
+        pos INTEGER DEFAULT 0)""")
+    if not conn.execute("SELECT id FROM amis_cost_items LIMIT 1").fetchone():
+        for i, n in enumerate(COST_SEED):
+            conn.execute("INSERT OR IGNORE INTO amis_cost_items (name, pos) VALUES (?,?)", (n, i))
+    conn.commit()
+
+
+def cost_names(conn):
+    _cost_ensure(conn)
+    return [r[0] for r in conn.execute("SELECT name FROM amis_cost_items ORDER BY pos, name")]
+
+
+def cost_add(conn, name):
+    _cost_ensure(conn)
+    name = (name or "").strip()
+    if not name:
+        return False
+    pos = conn.execute("SELECT IFNULL(MAX(pos),-1)+1 p FROM amis_cost_items").fetchone()[0]
+    conn.execute("INSERT OR IGNORE INTO amis_cost_items (name, pos) VALUES (?,?)", (name, pos))
+    conn.commit()
+    return True
+
+
+def cost_rename(conn, old, new):
+    new = (new or "").strip()
+    if not new:
+        return False
+    conn.execute("UPDATE amis_cost_items SET name=? WHERE name=?", (new, old))
+    conn.commit()
+    return True
+
+
+def cost_delete(conn, name):
+    conn.execute("DELETE FROM amis_cost_items WHERE name=?", (name,))
+    conn.commit()
+    return True

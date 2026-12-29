@@ -18,6 +18,84 @@ except ImportError:
 
 
 class AmisContractDialog(tk.Toplevel):
+
+    def _norm_fields(self, nm, with_salary=True):
+        f = [("city", "Город"), ("per_diem", "Командировочные ₽/сутки"),
+             ("hotel", "Гостиница ₽/сутки"), ("taxi", "Такси ₽"), ("flight", "Перелёт ₽"),
+             ("work_days_year", "Рабочих дней в году"),
+             ("unforeseen_pct", "Непредвиденные расходы, %"),
+             ("sales_pct", "Расходы на продажу, % от маржи"),
+             ("vat", "НДС, %"), ("norm_day_price", "Цена нормо-дня ₽"),
+             ("amis_share", "Доля маржи АМИС, %"), ("delivery", "Доставка ₽"),
+             ("orders_coef", "Коэффициент заказов")]
+        if with_salary:
+            for role in (nm.get("salary_month") or {}):
+                f.append(("sal_" + role, "ЗП " + role + " ₽/мес"))
+        return f
+
+    def _cost_names_mgr(self, cb):
+        w = tk.Toplevel(self)
+        w.title("Справочник наименований затрат")
+        w.geometry("520x430")
+        w.transient(self)
+        ttk.Label(w, text="Позиции используются во всех листах затрат",
+                  foreground="#666").pack(anchor="w", padx=10, pady=(8, 4))
+        wrap = ttk.Frame(w); wrap.pack(fill="both", expand=True, padx=10)
+        lb = tk.Listbox(wrap, exportselection=False)
+        vs = ttk.Scrollbar(wrap, orient=tk.VERTICAL, command=lb.yview)
+        lb.configure(yscroll=vs.set)
+        lb.pack(side=tk.LEFT, fill="both", expand=True)
+        vs.pack(side=tk.RIGHT, fill="y")
+
+        def fill(keep=None):
+            lb.delete(0, tk.END)
+            for n in K.cost_names(self.conn):
+                lb.insert(tk.END, n)
+            if keep:
+                names = list(lb.get(0, tk.END))
+                if keep in names:
+                    i = names.index(keep)
+                    lb.selection_set(i); lb.see(i)
+
+        def cur():
+            s = lb.curselection()
+            return lb.get(s[0]) if s else None
+
+        def add():
+            n = simpledialog.askstring("Новая позиция", "Наименование:", parent=w)
+            if n and K.cost_add(self.conn, n):
+                fill(n.strip())
+
+        def ren():
+            old = cur()
+            if not old:
+                return
+            n = simpledialog.askstring("Переименовать", "Наименование:", initialvalue=old, parent=w)
+            if n and K.cost_rename(self.conn, old, n):
+                fill(n.strip())
+
+        def dele():
+            old = cur()
+            if old and messagebox.askyesno("Удалить", "Удалить «%s» из справочника?" % old, parent=w):
+                K.cost_delete(self.conn, old)
+                fill()
+
+        def choose(ev=None):
+            n = cur()
+            if n:
+                cb["values"] = K.cost_names(self.conn)
+                cb.set(n)
+                w.destroy()
+        bar = ttk.Frame(w, padding=10); bar.pack(fill="x")
+        ttk.Button(bar, text="Добавить", command=add).pack(side=tk.LEFT, padx=3)
+        ttk.Button(bar, text="Переименовать", command=ren).pack(side=tk.LEFT, padx=3)
+        ttk.Button(bar, text="Удалить", command=dele).pack(side=tk.LEFT, padx=3)
+        ttk.Button(bar, text="Выбрать", command=choose).pack(side=tk.LEFT, padx=10)
+        ttk.Button(bar, text="Закрыть", command=lambda: (
+            cb.configure(values=K.cost_names(self.conn)), w.destroy())).pack(side=tk.RIGHT, padx=3)
+        lb.bind("<Double-1>", choose)
+        fill(cb.get())
+        w.grab_set()
     def __init__(self, parent, db, project="", app=None):
         super().__init__(parent)
         self.db, self.conn, self.app = db, db.conn, app
@@ -380,21 +458,89 @@ class AmisContractDialog(tk.Toplevel):
                     K.money(S), K.money(S * k), K.money(res["margin"]), K.money(res["margin_vat"])))
 
     def _norms_tab(self, f, nm):
-        rows = [("Источник суммы продажи", K.SELL_LABEL.get(nm.get("sell_source") or "contract", "—"))]
-        rows += [(k, str(nm.get(k))) for k in ("city", "per_diem", "hotel", "flight", "taxi",
-                                              "work_days_year", "unforeseen_pct", "sales_pct",
-                                              "vat", "norm_day_price", "amis_share", "delivery",
-                                              "orders_coef")]
-        for role, v in (nm.get("salary_month") or {}).items():
-            rows.append(("ЗП " + role, "%s ₽/мес · %s ₽/сутки" % (K.money(v), K.money(K.day_rate(role, nm)))))
-        self._grid(f, [("name", "Параметр", 320), ("val", "Значение", 420)], rows)
+        keys = [("sell_source", "Источник суммы продажи",
+                 K.SELL_LABEL.get(nm.get("sell_source") or "contract", "—"))]
+        for k, lab in self._norm_fields(nm):
+            if k.startswith("sal_"):
+                role = k[4:]
+                v = K.num((nm.get("salary_month") or {}).get(role))
+                keys.append((k, lab, "%g   (₽/сутки %s)" % (v, K.money(K.day_rate(role, nm)))))
+            elif k == "city":
+                keys.append((k, lab, str(nm.get(k) or "")))
+            else:
+                keys.append((k, lab, "%g" % K.num(nm.get(k))))
+        tv = self._grid(f, [("name", "Параметр", 340), ("val", "Значение", 420)],
+                        [(lab, val) for _k, lab, val in keys])
+        ttk.Label(f, text="Двойной клик по значению — изменить", foreground="#0a58ca"
+                  ).pack(side=tk.TOP, anchor="w", pady=(4, 0))
         bar = ttk.Frame(f); bar.pack(side=tk.BOTTOM, fill="x")
         ttk.Button(bar, text="Настройки", command=self.settings).pack(side=tk.LEFT, padx=3)
+        state = {"ed": None}
+
+        def kill():
+            if state["ed"] is not None:
+                try:
+                    state["ed"].destroy()
+                except Exception:
+                    pass
+                state["ed"] = None
+
+        def save(key, value):
+            kill()
+            d = dict(nm)
+            if key == "sell_source":
+                d["sell_source"] = next((k for k, t in K.SELL_SOURCES if t == value), "contract")
+            elif key.startswith("sal_"):
+                sm = dict(d.get("salary_month") or {})
+                sm[key[4:]] = K.num(value)
+                d["salary_month"] = sm
+            elif key == "city":
+                d[key] = value
+            else:
+                d[key] = K.num(value)
+            K.save_norms(self.conn, self._cid, d)
+            self.reload()
+
+        def edit(ev):
+            if tv.identify_region(ev.x, ev.y) != "cell":
+                return
+            row = tv.identify_row(ev.y)
+            col = tv.identify_column(ev.x)
+            if not row or col != "#2":
+                return
+            i = tv.index(row)
+            if i >= len(keys):
+                return
+            key, lab, val = keys[i]
+            box = tv.bbox(row, col)
+            if not box:
+                return
+            x, y, w, h = box
+            kill()
+            if key == "sell_source":
+                wd = ttk.Combobox(tv, values=[t for _k, t in K.SELL_SOURCES], state="readonly")
+                wd.set(val)
+                wd.place(x=x, y=y, width=w, height=h)
+                wd.focus_set()
+                wd.bind("<<ComboboxSelected>>", lambda e: save(key, wd.get()))
+                wd.bind("<Escape>", lambda e: kill())
+            else:
+                wd = ttk.Entry(tv)
+                wd.insert(0, val.split(" ")[0] if key.startswith("sal_") else val)
+                wd.select_range(0, tk.END)
+                wd.place(x=x, y=y, width=w, height=h)
+                wd.focus_set()
+                wd.bind("<Return>", lambda e: save(key, wd.get().strip()))
+                wd.bind("<FocusOut>", lambda e: save(key, wd.get().strip()))
+                wd.bind("<Escape>", lambda e: kill())
+            state["ed"] = wd
+        tv.bind("<Double-1>", edit)
 
     # ---------- редактирование строк ----------
-    def _row_form(self, title, fields, values, on_ok, combos=None, links=None, hint=""):
+    def _row_form(self, title, fields, values, on_ok, combos=None, links=None, hint="", plus=None):
         combos = combos or {}
         links = links or []
+        plus = plus or {}
         w = tk.Toplevel(self)
         w.title(title)
         w.geometry("580x%d" % (80 + 34 * len(fields) + (26 if hint else 0)))
@@ -403,13 +549,20 @@ class AmisContractDialog(tk.Toplevel):
         for i, (k, lab) in enumerate(fields):
             ttk.Label(w, text=lab + ":").grid(row=i, column=0, sticky="w", padx=10, pady=4)
             if k in combos:
-                e = ttk.Combobox(w, values=combos[k], width=42)
+                host = ttk.Frame(w)
+                host.grid(row=i, column=1, sticky="ew", padx=8)
+                vals = list(combos[k])
+                e = ttk.Combobox(host, values=vals, width=40)
                 cur = str(values.get(k, "") or "")
-                e.set(cur if cur in combos[k] else combos[k][0])
+                e.set(cur if cur else (vals[0] if vals else ""))
+                e.pack(side=tk.LEFT, fill="x", expand=True)
+                if k in plus:
+                    ttk.Button(host, text="+", width=2,
+                               command=lambda kk=k, cb=e: plus[kk](cb)).pack(side=tk.RIGHT, padx=(4, 0))
             else:
                 e = ttk.Entry(w, width=44)
                 e.insert(0, str(values.get(k, "")))
-            e.grid(row=i, column=1, sticky="ew", padx=8)
+                e.grid(row=i, column=1, sticky="ew", padx=8)
             ents[k] = e
         w.grid_columnconfigure(1, weight=1)
         busy = {"on": False}
@@ -502,7 +655,11 @@ class AmisContractDialog(tk.Toplevel):
             d["rows"] = rows
             K.save_sheet(self.conn, sh["id"], d)
         self._row_form("Строка затрат", [("name", "Наименование"), ("qty", "Кол-во"),
-                                        ("price", "Цена ₽ б/НДС")], vals, ok)
+                                        ("price", "Цена ₽ б/НДС")], vals, ok,
+                       combos={"name": K.cost_names(self.conn)},
+                       plus={"name": self._cost_names_mgr},
+                       hint="Наименование выбирается из справочника. Кнопка «+» — добавить, "
+                            "переименовать или удалить позицию (для всех листов затрат).")
 
     def _del_row(self, sh, tv, key):
         s = tv.selection()
@@ -560,14 +717,7 @@ class AmisContractDialog(tk.Toplevel):
         if not self._cid:
             return
         nm = K.norms(self.conn, self._cid)
-        fields = [("city", "Город"), ("per_diem", "Командировочные ₽/сутки"),
-                  ("hotel", "Гостиница ₽/сутки"), ("taxi", "Такси ₽"), ("flight", "Перелёт ₽"),
-                  ("work_days_year", "Рабочих дней в году"),
-                  ("unforeseen_pct", "Непредвиденные расходы, %"),
-                  ("sales_pct", "Расходы на продажу, % от маржи"),
-                  ("vat", "НДС, %"), ("norm_day_price", "Цена нормо-дня ₽"),
-                  ("amis_share", "Доля маржи АМИС, %"), ("delivery", "Доставка ₽"),
-                  ("orders_coef", "Коэффициент заказов")]
+        fields = self._norm_fields(nm, with_salary=False)
         vals = {k: nm.get(k) for k, _ in fields}
         for role, v in (nm.get("salary_month") or {}).items():
             fields.append(("sal_" + role, "ЗП " + role + " ₽/мес"))
