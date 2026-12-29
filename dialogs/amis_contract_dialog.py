@@ -282,6 +282,7 @@ class AmisContractDialog(tk.Toplevel):
 
     # ---------- листы ----------
     def build_sheets(self):
+        _keep_sheet = getattr(self, "_sid", None)
         for t in self.notebook.tabs():
             self.notebook.forget(t)
         self._frames = []
@@ -314,6 +315,14 @@ class AmisContractDialog(tk.Toplevel):
             res["sales_pct"] * 100, K.money(res["sales_cost"]), K.money(res["margin"]),
             K.money(res["margin_vat"]), K.money(res["amis_margin"]), K.money(res["vector_margin"]),
             res["it"]["iters"], K.money(res["it"]["exact_margin"])))
+        if _keep_sheet is not None:
+            for _i, (_f, _sh) in enumerate(getattr(self, "_frames", [])):
+                if _sh["id"] == _keep_sheet:
+                    try:
+                        self.notebook.select(_i)
+                    except Exception:
+                        pass
+                    break
         self.tab_changed()
 
     def tab_changed(self, e=None):
