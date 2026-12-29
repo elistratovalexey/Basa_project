@@ -17,6 +17,7 @@ DEF_NORMS = {
                      "Электронщик": 150000, "Сваршик": 130000, "Конструктор": 130000},
     "work_days_year": 247, "unforeseen_pct": 40.0, "sales_pct": 60.0, "vat": 22.0,
     "norm_day_price": 6581.0, "amis_share": 50.0, "delivery": 400000.0, "orders_coef": 1.8,
+    "sell_source": "contract",
 }
 
 
@@ -333,6 +334,17 @@ def calc(conn, db, cid):
         v = q * (pr + pe * rate)
         sell += v
         sell_rows.append((row.get("owner") or "Вектор", row.get("name") or "", q, pr, pe, v))
+    sell_src = "input"
+    mode = str(nm.get("sell_source") or "contract")
+    if mode != "input":
+        fs, frows = finance_sums(conn, db, project, ct.get("rate_date") or "")
+        order = [mode] + [m for m in ("contract", "payments", "spec", "paid") if m != mode]
+        for m in order:
+            if fs.get(m):
+                sell = fs[m]
+                sell_rows = frows[m]
+                sell_src = m
+                break
     costs = []
     amis_sheets = 0.0
     for s in shs:
@@ -354,6 +366,8 @@ def calc(conn, db, cid):
             "sales_pct": p, "it": it, "margin": M, "sales_cost": it["sales_cost"],
             "margin_vat": M * (1 + vat), "sell_vat": sell * (1 + vat),
             "amis_margin": M * (1 + vat) * share, "vector_margin": M * (1 + vat) * (1 - share),
+            "sell_source": sell_src,
+            "sell_source_label": SELL_LABEL.get(sell_src, sell_src),
             "contract_sum": sell * (1 + vat) * share, "contract_net": sell * share,
             "contract_vat": sell * share * vat}
 
@@ -619,3 +633,76 @@ def ensure_doc_sheet(conn, cid):
                      (cid,)).fetchone()
     if not r:
         add_sheet(conn, cid, "Договор", "doc", {})
+
+
+SELL_SOURCES = [("contract", "Договор (Финансы)"),
+                ("payments", "Платежи — все"),
+                ("paid", "Оплачено клиентом"),
+                ("spec", "Спецификация (план продажи)"),
+                ("input", "Лист «Входящие данные»")]
+SELL_LABEL = dict(SELL_SOURCES)
+
+
+def finance_sums(conn, db, project, rate_date=""):
+    """Суммы продажи из вкладки «Финансы» и связанных таблиц, в рублях."""
+    out = {"contract": 0.0, "payments": 0.0, "paid": 0.0, "spec": 0.0}
+    rows = {k: [] for k in out}
+    try:
+        pid = db.get_project_id(project)
+    except Exception:
+        pid = None
+    if not pid:
+        return out, rows
+
+    def rub(v, cur):
+        try:
+            return float(v or 0) * db.get_rate(cur, rate_date)
+        except Exception:
+            return float(v or 0)
+
+    def cols(t):
+        try:
+            return {r[1] for r in conn.execute("PRAGMA table_info(%s)" % t)}
+        except Exception:
+            return set()
+
+    pc = cols("projects")
+    if "contract_amount" in pc:
+        r = conn.execute("SELECT * FROM projects WHERE id=?", (pid,)).fetchone()
+        d = dict(r) if r else {}
+        amt = num(d.get("contract_amount"))
+        cur = d.get("contract_currency") or "RUB"
+        if amt > 0:
+            v = rub(amt, cur)
+            out["contract"] = v
+            rows["contract"].append(("Договор", "Сумма договора (Финансы)", 1, v, 0.0, v))
+
+    payc = cols("payments")
+    if "amount" in payc:
+        for p in conn.execute("SELECT * FROM payments WHERE project_id=? ORDER BY number", (pid,)):
+            d = dict(p)
+            a = num(d.get("amount"))
+            if a <= 0:
+                continue
+            v = rub(a, d.get("currency"))
+            out["payments"] += v
+            rows["payments"].append(("Финансы", "Платёж №%s от %s" % (
+                d.get("number"), pdate(d.get("date"))), 1, v, 0.0, v))
+            if d.get("paid"):
+                out["paid"] += v
+                rows["paid"].append(("Финансы", "Оплачен №%s от %s" % (
+                    d.get("number"), pdate(d.get("date"))), 1, v, 0.0, v))
+
+    sc = cols("specifications")
+    if "price" in sc:
+        for sp in conn.execute("SELECT * FROM specifications WHERE project_id=? ORDER BY number", (pid,)):
+            d = dict(sp)
+            q = num(d.get("quantity"), 1) or 1
+            base = q * num(d.get("price"))
+            if base <= 0:
+                continue
+            v = rub(base, d.get("currency"))
+            out["spec"] += v
+            rows["spec"].append(("Спецификация", d.get("name") or ("№%s" % d.get("number")),
+                                 q, v, 0.0, v))
+    return out, rows

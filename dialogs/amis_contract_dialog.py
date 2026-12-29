@@ -229,9 +229,10 @@ class AmisContractDialog(tk.Toplevel):
             else:
                 self._cost_tab(f, sh, nm)
         self.detail.config(text=(
-            "Продажа %s · Себестоимость %s · Доставка %s · Расходы на продажу %g%% = %s\n"
+            "Продажа %s (%s) · Себестоимость %s · Доставка %s · Расходы на продажу %g%% = %s\n"
             "Маржа %s (с НДС %s) · АМИС %s · Вектор %s · итераций %d · точная маржа %s") % (
-            K.money(res["sell"]), K.money(res["cost"]), K.money(res["delivery"]),
+            K.money(res["sell"]), res.get("sell_source_label", "—"),
+            K.money(res["cost"]), K.money(res["delivery"]),
             res["sales_pct"] * 100, K.money(res["sales_cost"]), K.money(res["margin"]),
             K.money(res["margin_vat"]), K.money(res["amis_margin"]), K.money(res["vector_margin"]),
             res["it"]["iters"], K.money(res["it"]["exact_margin"])))
@@ -289,6 +290,25 @@ class AmisContractDialog(tk.Toplevel):
 
     def _input_tab(self, f, sh):
         d = K.sheet_data(sh)
+        res = K.calc(self.conn, self.db, self._cid)
+        nm = res["norms"]
+        src = ttk.Frame(f)
+        src.pack(side=tk.TOP, fill="x", pady=(0, 6))
+        ttk.Label(src, text="Сумма продажи из:").pack(side=tk.LEFT, padx=(0, 6))
+        cb = ttk.Combobox(src, values=[t for _k, t in K.SELL_SOURCES], state="readonly", width=28)
+        cb.set(K.SELL_LABEL.get(nm.get("sell_source") or "contract", "Договор (Финансы)"))
+        cb.pack(side=tk.LEFT)
+
+        def _pick_src(ev=None):
+            key = next((k for k, t in K.SELL_SOURCES if t == cb.get()), "contract")
+            d2 = dict(nm)
+            d2["sell_source"] = key
+            K.save_norms(self.conn, self._cid, d2)
+            self.reload()
+        cb.bind("<<ComboboxSelected>>", _pick_src)
+        ttk.Label(src, foreground="#0a58ca",
+                  text="  фактически: %s → %s" % (res.get("sell_source_label", "—"),
+                                                  K.money(res["sell"]))).pack(side=tk.LEFT, padx=10)
         rate = K.num((self.conn.execute("SELECT rate FROM amis_contracts WHERE id=?",
                                             (self._cid,)).fetchone())[0]) or 87.6
         rows = []
@@ -344,7 +364,8 @@ class AmisContractDialog(tk.Toplevel):
                    rows, ("", "ИТОГО маржа", "", "", K.money(res["margin"]), K.money(res["margin_vat"])))
 
     def _norms_tab(self, f, nm):
-        rows = [(k, str(nm.get(k))) for k in ("city", "per_diem", "hotel", "flight", "taxi",
+        rows = [("Источник суммы продажи", K.SELL_LABEL.get(nm.get("sell_source") or "contract", "—"))]
+        rows += [(k, str(nm.get(k))) for k in ("city", "per_diem", "hotel", "flight", "taxi",
                                               "work_days_year", "unforeseen_pct", "sales_pct",
                                               "vat", "norm_day_price", "amis_share", "delivery",
                                               "orders_coef")]
