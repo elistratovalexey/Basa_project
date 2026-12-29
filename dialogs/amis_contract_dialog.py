@@ -19,6 +19,164 @@ except ImportError:
 
 class AmisContractDialog(tk.Toplevel):
 
+
+    def _role_pick(self, title, initial, on_ok):
+        w = tk.Toplevel(self)
+        w.title(title)
+        w.geometry("440x190")
+        w.transient(self)
+        ttk.Label(w, text="Категория:").grid(row=0, column=0, sticky="w", padx=12, pady=(14, 4))
+        hf = ttk.Frame(w)
+        hf.grid(row=0, column=1, sticky="ew", padx=8, pady=(14, 4))
+        cb = ttk.Combobox(hf, values=K.roles_list(self.conn), state="readonly", width=26)
+        names = K.roles_list(self.conn)
+        cb.set(initial if initial in names else (names[0] if names else ""))
+        cb.pack(side=tk.LEFT, fill="x", expand=True)
+        ttk.Button(hf, text="+", width=2,
+                   command=lambda: self._roles_mgr(cb)).pack(side=tk.LEFT, padx=(4, 0))
+        ttk.Label(w, text="ЗП ₽/сутки:").grid(row=1, column=0, sticky="w", padx=12, pady=4)
+        e_rate = ttk.Entry(w, width=16)
+        e_rate.grid(row=1, column=1, sticky="w", padx=8, pady=4)
+
+        def upd(ev=None):
+            e_rate.delete(0, tk.END)
+            e_rate.insert(0, "%g" % K.role_rate(self.conn, cb.get()))
+        cb.bind("<<ComboboxSelected>>", upd)
+        upd()
+        ttk.Label(w, text="«+» — добавить, переименовать, удалить категорию или задать ставку",
+                  foreground="#666", wraplength=400, justify="left").grid(
+            row=2, column=0, columnspan=2, sticky="w", padx=12, pady=(6, 0))
+
+        def ok(ev=None):
+            name = cb.get().strip()
+            if not name:
+                return
+            K.role_update(self.conn, name, rate=K.num(e_rate.get()))
+            w.destroy()
+            on_ok(name)
+        b = ttk.Frame(w, padding=10)
+        b.grid(row=3, column=0, columnspan=2)
+        ttk.Button(b, text="OK", command=ok).pack(side=tk.LEFT, padx=4)
+        ttk.Button(b, text="Отмена", command=w.destroy).pack(side=tk.LEFT, padx=4)
+        w.grid_columnconfigure(1, weight=1)
+        w.bind("<Return>", ok)
+        w.bind("<Escape>", lambda e: w.destroy())
+        w.grab_set()
+
+    def _roles_mgr(self, cb=None):
+        w = tk.Toplevel(self)
+        w.title("Справочник категорий сотрудников")
+        w.geometry("560x420")
+        w.transient(self)
+        ttk.Label(w, text="Категории используются в персонале и командировках всех листов",
+                  foreground="#666").pack(anchor="w", padx=10, pady=(8, 4))
+        wrap = ttk.Frame(w); wrap.pack(fill="both", expand=True, padx=10)
+        tv = ttk.Treeview(wrap, columns=("name", "rate", "month"), show="headings", height=10)
+        for k, t, wd in (("name", "Категория", 200), ("rate", "ЗП ₽/сутки", 130),
+                         ("month", "ЗП ₽/мес", 130)):
+            tv.heading(k, text=t)
+            tv.column(k, width=wd, anchor="w" if k == "name" else "e")
+        vs = ttk.Scrollbar(wrap, orient=tk.VERTICAL, command=tv.yview)
+        tv.configure(yscroll=vs.set)
+        tv.pack(side=tk.LEFT, fill="both", expand=True)
+        vs.pack(side=tk.RIGHT, fill="y")
+
+        def fill(keep=None):
+            for i in tv.get_children():
+                tv.delete(i)
+            K.ensure_roles(self.conn)
+            for r in self.conn.execute("SELECT name, day_rate, month_salary FROM amis_roles "
+                                       "ORDER BY pos, name"):
+                tv.insert("", tk.END, iid=r[0],
+                          values=(r[0], K.money(r[1]), K.money(r[2])))
+            if keep and tv.exists(keep):
+                tv.selection_set(keep); tv.see(keep)
+
+        def cur():
+            s = tv.selection()
+            return s[0] if s else None
+
+        def add():
+            n = simpledialog.askstring("Новая категория", "Название:", parent=w)
+            if not n:
+                return
+            rate = simpledialog.askstring("Ставка", "ЗП ₽/сутки (0 — из месяца):",
+                                          initialvalue="0", parent=w)
+            month = simpledialog.askstring("Оклад", "ЗП ₽/мес (0 — не задан):",
+                                           initialvalue="0", parent=w)
+            if K.role_add(self.conn, n, K.num(rate), K.num(month)):
+                fill(n.strip())
+
+        def ren():
+            old = cur()
+            if not old:
+                return
+            n = simpledialog.askstring("Переименовать", "Название:", initialvalue=old, parent=w)
+            if n and K.role_rename(self.conn, old, n):
+                fill(n.strip())
+
+        def dele():
+            old = cur()
+            if old and messagebox.askyesno("Удалить", "Удалить «%s»?" % old, parent=w):
+                K.role_delete(self.conn, old)
+                fill()
+
+        def edit(ev):
+            if tv.identify_region(ev.x, ev.y) != "cell":
+                return
+            row = tv.identify_row(ev.y)
+            col = tv.identify_column(ev.x)
+            if not row or col == "#1":
+                return
+            key = "day_rate" if col == "#2" else "month_salary"
+            box_ = tv.bbox(row, col)
+            if not box_:
+                return
+            x, y, ww, hh = box_
+            r = self.conn.execute("SELECT day_rate, month_salary FROM amis_roles WHERE name=?",
+                                  (row,)).fetchone()
+            e = ttk.Entry(tv)
+            e.insert(0, "%g" % K.num(r[0] if col == "#2" else r[1]))
+            e.select_range(0, tk.END)
+            e.place(x=x, y=y, width=ww, height=hh)
+            e.focus_set()
+
+            def commit(ev=None):
+                v = K.num(e.get())
+                try:
+                    e.destroy()
+                except Exception:
+                    pass
+                if key == "day_rate":
+                    K.role_update(self.conn, row, rate=v)
+                else:
+                    K.role_update(self.conn, row, month=v)
+                fill(row)
+            e.bind("<Return>", commit)
+            e.bind("<FocusOut>", commit)
+            e.bind("<Escape>", lambda ev: e.destroy())
+        tv.bind("<Double-1>", edit)
+
+        def choose():
+            n = cur()
+            if n and cb is not None:
+                cb["values"] = K.roles_list(self.conn)
+                cb.set(n)
+                try:
+                    cb.event_generate("<<ComboboxSelected>>")
+                except Exception:
+                    pass
+            w.destroy()
+        bar = ttk.Frame(w, padding=10); bar.pack(fill="x")
+        ttk.Button(bar, text="Добавить", command=add).pack(side=tk.LEFT, padx=3)
+        ttk.Button(bar, text="Переименовать", command=ren).pack(side=tk.LEFT, padx=3)
+        ttk.Button(bar, text="Удалить", command=dele).pack(side=tk.LEFT, padx=3)
+        ttk.Button(bar, text="Выбрать", command=choose).pack(side=tk.LEFT, padx=10)
+        ttk.Button(bar, text="Закрыть", command=w.destroy).pack(side=tk.RIGHT, padx=3)
+        ttk.Label(w, text="Двойной клик по ставке — изменить", foreground="#0a58ca").pack(
+            anchor="w", padx=12, pady=(0, 6))
+        fill()
+        w.grab_set()
     def _norm_fields(self, nm, with_salary=True):
         f = [("city", "Город"), ("per_diem", "Командировочные ₽/сутки"),
              ("hotel", "Гостиница ₽/сутки"), ("taxi", "Такси ₽"), ("flight", "Перелёт ₽"),
@@ -488,16 +646,13 @@ class AmisContractDialog(tk.Toplevel):
             self.reload()
 
         def add_role():
-            from tkinter import simpledialog as _sd
-            r = _sd.askstring("Роль", "Категория (" + ", ".join(K.ROLES) + "):",
-                              initialvalue="Слесарь", parent=box)
-            if not r:
-                return
-            staff.append({"role": r.strip(), "count": 0, "days": 0,
-                          "rate": K.day_rate(r.strip(), nm)})
-            dd = K.sheet_data(sh); dd["staff"] = staff
-            K.save_sheet(self.conn, sh["id"], dd)
-            self.reload()
+            def picked(name):
+                staff.append({"role": name, "count": 0, "days": 0,
+                              "rate": K.role_rate(self.conn, name)})
+                dd = K.sheet_data(sh); dd["staff"] = staff
+                K.save_sheet(self.conn, sh["id"], dd)
+                self.reload()
+            self._role_pick("Категория сотрудника", "Слесарь", picked)
 
         def del_role():
             if len(staff) <= 1:
@@ -574,9 +729,19 @@ class AmisContractDialog(tk.Toplevel):
             ents[k] = e
             r += 1
         ttk.Label(box, text="Тип сотрудника:").grid(row=r, column=0, sticky="w", pady=1)
-        cb = ttk.Combobox(box, values=K.ROLES, state="readonly", width=14)
+        hf = ttk.Frame(box)
+        hf.grid(row=r, column=1, sticky="e", pady=1)
+        cb = ttk.Combobox(hf, values=K.roles_list(self.conn), state="readonly", width=14)
         cb.set(tr.get("role") or "Слесарь")
-        cb.grid(row=r, column=1, sticky="e", pady=1)
+        cb.pack(side=tk.LEFT)
+
+        def _plus_role():
+            def picked(name):
+                cb["values"] = K.roles_list(self.conn)
+                cb.set(name)
+                pick_role()
+            self._role_pick("Категория сотрудника", cb.get(), picked)
+        ttk.Button(hf, text="+", width=2, command=_plus_role).pack(side=tk.LEFT, padx=(3, 0))
         r += 1
         ttk.Label(box, text="Расходы на командировку:").grid(row=r, column=0, sticky="w", pady=(6, 1))
         l_tr = ttk.Label(box, text=K.money(t.get("trip_travel")), foreground="#0a58ca")

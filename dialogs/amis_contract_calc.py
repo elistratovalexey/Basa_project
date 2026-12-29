@@ -140,6 +140,10 @@ def norms(conn, cid):
     except Exception:
         pass
     d.setdefault("salary_month", DEF_NORMS["salary_month"])
+    try:
+        d = norms_roles(conn, d)
+    except Exception:
+        pass
     return d
 
 
@@ -151,13 +155,21 @@ def save_norms(conn, cid, d):
 
 
 def day_rate(role, nm):
-    """Ставка ₽/сутки: явная из норм, иначе из ЗП в месяц."""
-    r = num((nm.get("day_rates") or {}).get(role))
+    """Ставка ₽/сутки: устойчиво к написанию категории, всегда ненулевая."""
+    r = _lookup(nm.get("day_rates"), role)
     if r > 0:
         return r
-    m = num((nm.get("salary_month") or {}).get(role))
+    m = _lookup(nm.get("salary_month"), role)
     days = num(nm.get("work_days_year"), 247) or 247
-    return m * 12.0 / days
+    if m > 0:
+        return m * 12.0 / days
+    r = _lookup(DEF_NORMS.get("day_rates"), role)
+    if r > 0:
+        return r
+    m = _lookup(DEF_NORMS.get("salary_month"), role)
+    if m > 0:
+        return m * 12.0 / days
+    return num(nm.get("norm_day_price"), 6581) or 6581.0
 
 
 def staff_cost(data, nm):
@@ -819,3 +831,111 @@ def cost_delete(conn, name):
     conn.execute("DELETE FROM amis_cost_items WHERE name=?", (name,))
     conn.commit()
     return True
+
+
+ROLE_ALIAS = {"сварщик": "сваршик", "сваршик": "сваршик",
+              "инженер технолог": "инженер-технолог",
+              "инженер-технолог": "инженер-технолог",
+              "инженер технолог ": "инженер-технолог"}
+
+
+def role_key(name):
+    t = re.sub(r"\s+", " ", str(name or "").strip().lower().replace("ё", "е"))
+    return ROLE_ALIAS.get(t, t)
+
+
+def _lookup(d, role):
+    key = role_key(role)
+    for k, v in (d or {}).items():
+        if role_key(k) == key:
+            return num(v)
+    return 0.0
+
+
+def ensure_roles(conn):
+    conn.execute("""CREATE TABLE IF NOT EXISTS amis_roles (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT UNIQUE NOT NULL,
+        day_rate REAL DEFAULT 0, month_salary REAL DEFAULT 0, pos INTEGER DEFAULT 0)""")
+    if not conn.execute("SELECT id FROM amis_roles LIMIT 1").fetchone():
+        for i, r in enumerate(ROLES):
+            dr = _lookup(DEF_NORMS.get("day_rates"), r)
+            ms = _lookup(DEF_NORMS.get("salary_month"), r)
+            conn.execute("INSERT OR IGNORE INTO amis_roles (name, day_rate, month_salary, pos) "
+                         "VALUES (?,?,?,?)", (r, dr, ms, i))
+    conn.commit()
+
+
+def roles_list(conn):
+    ensure_roles(conn)
+    return [r[0] for r in conn.execute("SELECT name FROM amis_roles ORDER BY pos, name")]
+
+
+def role_rate(conn, name):
+    ensure_roles(conn)
+    r = conn.execute("SELECT day_rate, month_salary FROM amis_roles WHERE name=?",
+                     (name,)).fetchone()
+    if r:
+        if num(r[0]) > 0:
+            return num(r[0])
+        if num(r[1]) > 0:
+            return num(r[1]) * 12.0 / 247.0
+    return _lookup(DEF_NORMS.get("day_rates"), name) or num(DEF_NORMS.get("norm_day_price"), 6581)
+
+
+def role_add(conn, name, rate=0, month=0):
+    ensure_roles(conn)
+    name = (name or "").strip()
+    if not name:
+        return False
+    pos = conn.execute("SELECT IFNULL(MAX(pos),-1)+1 p FROM amis_roles").fetchone()[0]
+    if num(rate) <= 0:
+        rate = _lookup(DEF_NORMS.get("day_rates"), name)
+    if num(month) <= 0:
+        month = _lookup(DEF_NORMS.get("salary_month"), name)
+    conn.execute("INSERT OR IGNORE INTO amis_roles (name, day_rate, month_salary, pos) "
+                 "VALUES (?,?,?,?)", (name, num(rate), num(month), pos))
+    conn.commit()
+    return True
+
+
+def role_update(conn, name, rate=None, month=None):
+    if rate is not None:
+        conn.execute("UPDATE amis_roles SET day_rate=? WHERE name=?", (num(rate), name))
+    if month is not None:
+        conn.execute("UPDATE amis_roles SET month_salary=? WHERE name=?", (num(month), name))
+    conn.commit()
+    return True
+
+
+def role_rename(conn, old, new):
+    new = (new or "").strip()
+    if not new:
+        return False
+    conn.execute("UPDATE amis_roles SET name=? WHERE name=?", (new, old))
+    conn.commit()
+    return True
+
+
+def role_delete(conn, name):
+    conn.execute("DELETE FROM amis_roles WHERE name=?", (name,))
+    conn.commit()
+    return True
+
+
+def norms_roles(conn, nm):
+    """Дополняет нормы ставками из справочника категорий."""
+    d = dict(nm)
+    dr = dict(d.get("day_rates") or {})
+    ms = dict(d.get("salary_month") or {})
+    try:
+        ensure_roles(conn)
+        for r in conn.execute("SELECT name, day_rate, month_salary FROM amis_roles"):
+            if num(r[1]) > 0:
+                dr.setdefault(r[0], num(r[1]))
+                dr[r[0]] = num(r[1])
+            if num(r[2]) > 0:
+                ms.setdefault(r[0], num(r[2]))
+    except Exception:
+        pass
+    d["day_rates"], d["salary_month"] = dr, ms
+    return d
