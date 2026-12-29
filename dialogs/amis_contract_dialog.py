@@ -289,7 +289,7 @@ class AmisContractDialog(tk.Toplevel):
 
     def _input_tab(self, f, sh):
         d = K.sheet_data(sh)
-        rate = K.num(dict(self.conn.execute("SELECT rate FROM amis_contracts WHERE id=?",
+        rate = K.num((self.conn.execute("SELECT rate FROM amis_contracts WHERE id=?",
                                             (self._cid,)).fetchone())[0]) or 87.6
         rows = []
         tot = 0.0
