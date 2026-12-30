@@ -278,11 +278,13 @@ class AmisContractDialog(tk.Toplevel):
 
         top = ttk.LabelFrame(self, text="Договоры · двойной клик — открыть листы", padding=6)
         top.pack(fill="x", padx=10, pady=4)
-        cols = ("project", "sell", "cost", "margin", "rate", "date")
+        cols = ("project", "sell", "cost", "margin", "cnet", "cvat", "rate", "date")
         self.tree = ttk.Treeview(top, columns=cols, show="headings", height=6, style="Ac.Treeview")
-        for c, t, w in (("project", "Проект", 260), ("sell", "Сумма продажи", 170),
-                        ("cost", "Себестоимость", 170), ("margin", "Маржа", 170),
-                        ("rate", "Курс €", 90), ("date", "Дата курса", 110)):
+        for c, t, w in (("project", "Проект", 200), ("sell", "Сумма продажи", 150),
+                        ("cost", "Себестоимость", 150), ("margin", "Маржа", 150),
+                        ("cnet", "Договор АМИС б/НДС", 160),
+                        ("cvat", "Договор АМИС с НДС", 160),
+                        ("rate", "Курс €", 80), ("date", "Дата курса", 100)):
             self.tree.heading(c, text=t)
             self.tree.column(c, width=w, anchor="w" if c == "project" else "e")
         self.tree.pack(fill="x")
@@ -321,6 +323,7 @@ class AmisContractDialog(tk.Toplevel):
             r = K.calc(self.conn, self.db, ct["id"])
             self.tree.insert("", tk.END, iid=str(ct["id"]), values=(
                 ct["project_name"], K.money(r["sell"]), K.money(r["cost"]), K.money(r["margin"]),
+                K.money(r.get("contract_net")), K.money(r.get("contract_sum")),
                 "%.4f" % r["rate"], ct.get("rate_date") or ""),
                 tags=("neg",) if r["margin"] < 0 else ())
         self.lbl.config(text="договоров: %d" % len(self.tree.get_children()))
@@ -776,9 +779,11 @@ class AmisContractDialog(tk.Toplevel):
         info = ttk.Frame(f)
         info.pack(side=tk.TOP, fill="x", pady=(0, 6))
         ttk.Label(info, foreground="#0a58ca", justify="left",
-                  text="Себестоимость Вектор (заказы × коэф + закупки РФ): %s   ·   "
-                       "Себестоимость АМИС (листы + закупки РФ): %s"
-                       % (K.money(res.get("vector_cost")), K.money(res.get("amis_cost")))
+                  text="Себестоимость Вектор: %s   ·   Себестоимость АМИС: %s   ·   "
+                       "Договор АМИС = расходы АМИС + %g%% маржи = %s (с НДС %s)"
+                       % (K.money(res.get("vector_cost")), K.money(res.get("amis_cost")),
+                          res["norms"].get("amis_share", 50),
+                          K.money(res.get("contract_net")), K.money(res.get("contract_sum")))
                   ).pack(side=tk.LEFT)
         rows = []
         for i, a in enumerate(res.get("alloc") or [], 1):

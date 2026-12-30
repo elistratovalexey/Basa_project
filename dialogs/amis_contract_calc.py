@@ -429,6 +429,7 @@ def calc(conn, db, cid):
             c2 = 0.0
         alloc.append({"owner": own, "name": name, "qty": q, "sale": v,
                       "cost": c2, "margin": v - c2, "group": g})
+    ca = contract_amount(ami_cost, M, share, vat)
     return {"contract": ct, "project": project, "norms": nm, "rate": rate, "vat": vat,
             "sell": sell, "sell_rows": sell_rows, "cost_sheets": costs,
             "amis_sheets": amis_sheets, "proj": pc, "cost": C, "delivery": D,
@@ -438,8 +439,9 @@ def calc(conn, db, cid):
             "alloc": alloc, "vector_cost": vec_cost, "amis_cost": ami_cost,
             "sell_source": sell_src,
             "sell_source_label": SELL_LABEL.get(sell_src, sell_src),
-            "contract_sum": sell * (1 + vat) * share, "contract_net": sell * share,
-            "contract_vat": sell * share * vat}
+            "contract_sum": ca["total"], "contract_net": ca["net"],
+            "contract_vat": ca["vat"],
+            "amis_contract_net": ca["net"], "amis_contract_total": ca["total"]}
 
 
 # ================= Excel =================
@@ -493,6 +495,8 @@ def export_xlsx(conn, db, cid, path):
     cs.append(["", "Заказы ВЕКТОР × коэф", round(res["proj"]["vector_orders"], 2)])
     cs.append(["", "Закупки РФ ВЕКТОР", round(res["proj"]["vector_specs"], 2)])
     cs.append(["", "Закупки РФ АМИС", round(res["proj"]["amis_specs"], 2)])
+    cs.append(["", "Сумма договора АМИС без НДС", round(res["contract_net"], 2)])
+    cs.append(["", "Сумма договора АМИС с НДС", round(res["contract_sum"], 2)])
     cs.append(["", "Маржа АМИС", round(res["amis_margin"], 2)])
     cs.append(["", "Маржа Вектор", round(res["vector_margin"], 2)])
     cs.append(["", "Итераций расчёта", res["it"]["iters"],
@@ -939,3 +943,9 @@ def norms_roles(conn, nm):
         pass
     d["day_rates"], d["salary_month"] = dr, ms
     return d
+
+
+def contract_amount(amis_cost, margin, share, vat):
+    """Сумма договора с АМИС = расходы АМИС + доля маржи АМИС × маржа."""
+    net = num(amis_cost) + num(share) * num(margin)
+    return {"net": net, "vat": net * num(vat), "total": net * (1.0 + num(vat))}
