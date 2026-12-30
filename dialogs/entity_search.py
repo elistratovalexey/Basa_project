@@ -1,47 +1,38 @@
 # -*- coding: utf-8 -*-
-"""Поиск юридического лица по названию с выдачей ИНН: локальный справочник + DaData."""
+"""Поиск юридического лица: справочник + DaData. Ошибки показываются, а не глотаются."""
+import json
 import threading
+import urllib.error
+import urllib.request
 import tkinter as tk
 from tkinter import ttk, messagebox
 
-
-def _td():
-    try:
-        from dialogs import transport_dialog as T
-        return T
-    except Exception:
-        try:
-            import transport_dialog as T
-            return T
-        except Exception:
-            return None
+DADATA_URL = "https://suggestions.dadata.ru/suggestions/api/4_1/rs/suggest/party"
 
 
-def token(conn):
-    T = _td()
-    if T is not None:
-        try:
-            return T.get_token(conn) or ""
-        except Exception:
-            pass
+# ---------- токен: только главный поток ----------
+def read_token(conn):
+    tok = ""
     try:
         r = conn.execute("SELECT dadata_token FROM transport_settings WHERE id=1").fetchone()
-        return (r[0] if r else "") or ""
+        tok = (r[0] if r else "") or ""
     except Exception:
-        return ""
+        tok = ""
+    tok = tok.strip()
+    if tok.lower().startswith("token "):
+        tok = tok[6:].strip()
+    return tok
 
 
 def save_token(conn, tok):
-    T = _td()
-    if T is not None:
-        try:
-            T.set_token(conn, tok)
-            return True
-        except Exception:
-            pass
+    tok = (tok or "").strip()
+    if tok.lower().startswith("token "):
+        tok = tok[6:].strip()
     try:
+        conn.execute("CREATE TABLE IF NOT EXISTS transport_settings "
+                     "(id INTEGER PRIMARY KEY, dadata_token TEXT DEFAULT '')")
         conn.execute("INSERT OR IGNORE INTO transport_settings (id) VALUES (1)")
-        conn.execute("UPDATE transport_settings SET dadata_token=? WHERE id=1", (tok.strip(),))
+        conn.execute("UPDATE transport_settings SET dadata_token=? WHERE id=1", (tok,))
         conn.commit()
         return True
     except Exception:
@@ -49,23 +40,27 @@ def save_token(conn, tok):
 
 
 def inn_valid(inn):
-    T = _td()
-    if T is not None:
-        try:
-            return bool(T.inn_ok(inn))
-        except Exception:
-            pass
     d = "".join(ch for ch in str(inn or "") if ch.isdigit())
-    return len(d) in (10, 12)
+    if len(d) == 10:
+        w = (2, 4, 10, 3, 5, 9, 4, 6, 8)
+        return sum(w[i] * int(d[i]) for i in range(9)) % 11 % 10 == int(d[9])
+    if len(d) == 12:
+        w1 = (7, 2, 4, 10, 3, 5, 9, 4, 6, 8)
+        w2 = (3, 7, 2, 4, 10, 3, 5, 9, 4, 6, 8)
+        n1 = sum(w1[i] * int(d[i]) for i in range(10)) % 11 % 10
+        n2 = sum(w2[i] * int(d[i]) for i in range(11)) % 11 % 10
+        return n1 == int(d[10]) and n2 == int(d[11])
+    return False
 
 
-def local_search(conn, q, limit=12):
+# ---------- локальный справочник: главный поток ----------
+def local_search(conn, q, limit=15):
     out = []
     try:
         like = "%" + str(q).strip() + "%"
         for r in conn.execute(
                 "SELECT name, inn, kpp, ogrn, legal_address FROM transport_orgs "
-                "WHERE name LIKE ? ORDER BY name LIMIT ?", (like, limit)):
+                "WHERE name LIKE ? OR inn LIKE ? ORDER BY name LIMIT ?", (like, like, limit)):
             out.append({"name": r[0] or "", "inn": r[1] or "", "kpp": r[2] or "",
                         "ogrn": r[3] or "", "address": r[4] or "", "status": "",
                         "src": "справочник"})
@@ -74,47 +69,108 @@ def local_search(conn, q, limit=12):
     return out
 
 
-def remote_search(conn, q, limit=12):
-    T = _td()
-    tok = token(conn)
-    if T is None or not tok:
-        return []
+# ---------- сеть: без обращения к БД, можно в потоке ----------
+def suggest(query, token, count=15):
+    """Возвращает (список, текст_ошибки)."""
+    token = (token or "").strip()
+    if not token:
+        return [], "Токен DaData не задан — нажмите «Токен DaData»"
+    body = json.dumps({"query": str(query), "count": int(count)}).encode("utf-8")
+    req = urllib.request.Request(DADATA_URL, data=body, headers={
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+        "Authorization": "Token " + token})
     try:
-        rows = T.suggest_party(q, tok, count=limit)
-        for r in rows:
-            r["src"] = "DaData"
-        return rows
-    except Exception:
-        return []
+        with urllib.request.urlopen(req, timeout=25) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        detail = ""
+        try:
+            detail = e.read().decode("utf-8", "replace").strip()[:220]
+        except Exception:
+            pass
+        msg = {400: "400: неверный запрос",
+               401: "401: токен не принят",
+               403: "403: доступ запрещён — нужен API-ключ (не Secret-ключ), "
+                    "подтверждённая почта и активный тариф",
+               405: "405: метод не поддерживается",
+               429: "429: превышен лимит запросов"}.get(e.code, "HTTP %s" % e.code)
+        return [], msg + (" · " + detail if detail else "")
+    except Exception as e:
+        return [], "сеть: %s: %s" % (type(e).__name__, e)
+    out = []
+    for s in data.get("suggestions") or []:
+        d = s.get("data") or {}
+        addr = ((d.get("address") or {}).get("unrestricted_value")
+                or (d.get("address") or {}).get("value") or "")
+        nm = ((d.get("name") or {}).get("short_with_opf") or s.get("value") or "")
+        out.append({"name": nm, "inn": d.get("inn") or "", "kpp": d.get("kpp") or "",
+                    "ogrn": d.get("ogrn") or "", "address": addr,
+                    "status": ((d.get("state") or {}).get("status") or ""),
+                    "src": "DaData"})
+    return out, ""
 
 
-def search(conn, q, limit=12):
-    """Сначала справочник, затем DaData; без дублей по ИНН."""
+def search(conn, q, limit=15):
+    """Синхронный поиск (главный поток). Возвращает (строки, ошибки)."""
     q = str(q or "").strip()
-    if len(q) < 3:
-        return []
-    out, seen = [], set()
-    for r in local_search(conn, q, limit) + remote_search(conn, q, limit):
+    if len(q) < 2:
+        return [], []
+    rows = local_search(conn, q, limit)
+    errs = []
+    remote, err = suggest(q, read_token(conn), limit)
+    if err:
+        errs.append(err)
+    seen = set()
+    out = []
+    for r in rows + remote:
         key = (r.get("inn") or "") + "|" + (r.get("name") or "").lower()
         if key in seen:
             continue
         seen.add(key)
         out.append(r)
-        if len(out) >= limit:
-            break
-    return out
+    return out[:limit], errs
+
+
+def search_bg(widget, conn, q, callback):
+    """Локально — сразу, сеть — в потоке. callback(rows, errors) в главном потоке."""
+    q = str(q or "").strip()
+    if len(q) < 2:
+        callback([], [])
+        return
+    local = local_search(conn, q)
+    tok = read_token(conn)
+    if local:
+        callback(local, [])
+
+    def work():
+        rows, err = suggest(q, tok)
+
+        def done():
+            seen, out = set(), []
+            for r in local + rows:
+                key = (r.get("inn") or "") + "|" + (r.get("name") or "").lower()
+                if key in seen:
+                    continue
+                seen.add(key)
+                out.append(r)
+            callback(out, [err] if err else [])
+        try:
+            widget.after(0, done)
+        except Exception:
+            pass
+    threading.Thread(target=work, daemon=True).start()
 
 
 def remember(conn, item):
-    """Найденную организацию запоминаем в справочнике транспорта."""
     name = (item.get("name") or "").strip()
     if not name:
         return
     try:
         conn.execute("INSERT OR IGNORE INTO transport_orgs (name) VALUES (?)", (name,))
-        conn.execute("UPDATE transport_orgs SET inn=?, kpp=?, ogrn=?, legal_address=? "
-                     "WHERE name=?", (item.get("inn") or "", item.get("kpp") or "",
-                                      item.get("ogrn") or "", item.get("address") or "", name))
+        conn.execute("UPDATE transport_orgs SET inn=?, kpp=?, ogrn=?, legal_address=? WHERE name=?",
+                     (item.get("inn") or "", item.get("kpp") or "",
+                      item.get("ogrn") or "", item.get("address") or "", name))
         conn.commit()
     except Exception:
         pass
@@ -128,18 +184,14 @@ def _line(r):
 
 
 class Suggest:
-    """Всплывающие подсказки под полем названия."""
-
     def __init__(self, entry, conn, on_pick):
         self.e, self.conn, self.on_pick = entry, conn, on_pick
-        self.win = None
-        self.lb = None
+        self.win = self.lb = None
         self.rows = []
         self._job = None
         self._seq = 0
         entry.bind("<KeyRelease>", self._key, add="+")
         entry.bind("<Escape>", lambda e: self.hide(), add="+")
-        entry.bind("<FocusOut>", lambda e: self.e.after(200, self.hide), add="+")
 
     def hide(self):
         if self.win is not None:
@@ -147,8 +199,7 @@ class Suggest:
                 self.win.destroy()
             except Exception:
                 pass
-            self.win = None
-            self.lb = None
+            self.win = self.lb = None
 
     def _key(self, ev):
         if ev.keysym in ("Return", "Escape", "Up", "Down", "Tab"):
@@ -171,23 +222,11 @@ class Suggest:
         self._seq += 1
         seq = self._seq
 
-        def work():
-            rows = search(self.conn, q)
-
-            def done():
-                if seq != self._seq or not rows:
-                    return
-                try:
-                    if self.e.focus_get() is not self.e and self.lb is None:
-                        return
-                except Exception:
-                    pass
-                self.show(rows)
-            try:
-                self.e.after(0, done)
-            except Exception:
-                pass
-        threading.Thread(target=work, daemon=True).start()
+        def cb(rows, errs):
+            if seq != self._seq or not rows:
+                return
+            self.show(rows)
+        search_bg(self.e, self.conn, q, cb)
 
     def show(self, rows):
         self.hide()
@@ -198,8 +237,8 @@ class Suggest:
         try:
             x = self.e.winfo_rootx()
             y = self.e.winfo_rooty() + self.e.winfo_height()
-            wd = max(self.e.winfo_width(), 520)
-            w.geometry("%dx%d+%d+%d" % (wd, min(28 * len(rows) + 6, 240), x, y))
+            wd = max(self.e.winfo_width(), 560)
+            w.geometry("%dx%d+%d+%d" % (wd, min(26 * len(rows) + 6, 240), x, y))
         except Exception:
             pass
         lb = tk.Listbox(w, activestyle="dotbox", font=("Arial", 9))
@@ -218,59 +257,104 @@ class Suggest:
         lb.bind("<Return>", pick)
         lb.bind("<Double-1>", pick)
         lb.bind("<Escape>", lambda e: self.hide())
-        lb.bind("<FocusOut>", lambda e: self.hide())
         self.win, self.lb = w, lb
 
 
+def token_dialog(parent, conn, after=None):
+    win = tk.Toplevel(parent)
+    win.title("Токен DaData")
+    win.geometry("640x300")
+    win.transient(parent)
+    ttk.Label(win, text="API-ключ DaData (не Secret-ключ):").pack(anchor="w", padx=12, pady=(12, 2))
+    te = ttk.Entry(win, width=72)
+    te.pack(padx=12)
+    cur = read_token(conn)
+    te.insert(0, cur)
+    ttk.Label(win, foreground="#666", justify="left", wraplength=600,
+              text="dadata.ru → Личный кабинет → API ключи → «API-ключ».\n"
+                   "Хранится в transport_settings — общий с «ЗАКАЗ ТРАНСПОРТА».\n"
+                   "Для подсказок нужен подтверждённый e-mail и доступ к API подсказок."
+              ).pack(anchor="w", padx=12, pady=(6, 0))
+    lbl = ttk.Label(win, text="", justify="left", wraplength=600)
+    lbl.pack(anchor="w", padx=12, pady=(8, 0))
+
+    def test():
+        tok = te.get().strip()
+        save_token(conn, tok)
+        lbl.config(text="проверяю…", foreground="#666")
+
+        def work():
+            rows, err = suggest("ВЕКТОР ГРУПП", tok, 3)
+
+            def done():
+                if err:
+                    lbl.config(text="ОШИБКА: " + err, foreground="#b02a37")
+                elif rows:
+                    lbl.config(text="Связь есть. Пример: %s · ИНН %s"
+                               % (rows[0]["name"], rows[0]["inn"]), foreground="#198754")
+                else:
+                    lbl.config(text="Запрос прошёл, но список пуст", foreground="#b8860b")
+            try:
+                win.after(0, done)
+            except Exception:
+                pass
+        threading.Thread(target=work, daemon=True).start()
+
+    def ok():
+        save_token(conn, te.get())
+        win.destroy()
+        if after:
+            after()
+    b = ttk.Frame(win, padding=10); b.pack(fill="x")
+    ttk.Button(b, text="Проверить связь", command=test).pack(side=tk.LEFT, padx=4)
+    ttk.Button(b, text="Сохранить", command=ok).pack(side=tk.LEFT, padx=4)
+    ttk.Button(b, text="Закрыть", command=win.destroy).pack(side=tk.RIGHT, padx=4)
+    win.grab_set()
+
+
 def open_finder(parent, conn, on_pick):
-    """Окно поиска: название → список с ИНН, КПП, ОГРН, адресом."""
     w = tk.Toplevel(parent)
     w.title("Поиск юридического лица")
-    w.geometry("900x520")
+    w.geometry("980x560")
     w.transient(parent)
     top = ttk.Frame(w, padding=(10, 8)); top.pack(fill="x")
     ttk.Label(top, text="Название или ИНН:").pack(side=tk.LEFT)
     e = ttk.Entry(top, width=44); e.pack(side=tk.LEFT, padx=6)
     e.focus_set()
-    lbl = ttk.Label(top, text="", foreground="#0a58ca"); lbl.pack(side=tk.LEFT, padx=8)
+    lbl = ttk.Label(w, text="", foreground="#0a58ca", justify="left", wraplength=940)
+    lbl.pack(anchor="w", padx=12)
     tv = ttk.Treeview(w, columns=("name", "inn", "kpp", "ogrn", "addr", "src"),
-                      show="headings", height=14)
+                      show="headings", height=15)
     for k, t, wd in (("name", "Наименование", 300), ("inn", "ИНН", 110), ("kpp", "КПП", 90),
                      ("ogrn", "ОГРН", 130), ("addr", "Адрес", 240), ("src", "Источник", 90)):
         tv.heading(k, text=t)
         tv.column(k, width=wd, anchor="w")
-    tv.pack(fill="both", expand=True, padx=10)
+    tv.pack(fill="both", expand=True, padx=10, pady=(4, 0))
     rows = {"v": []}
 
     def run(ev=None):
         q = e.get().strip()
-        if len(q) < 3:
-            lbl.config(text="введите минимум 3 символа", foreground="#b8860b")
+        if len(q) < 2:
+            lbl.config(text="введите минимум 2 символа", foreground="#b8860b")
             return
         lbl.config(text="поиск…", foreground="#666")
         for i in tv.get_children():
             tv.delete(i)
 
-        def work():
-            res = search(conn, q, limit=20)
-
-            def done():
-                rows["v"] = res
-                for r in res:
-                    tv.insert("", tk.END, values=(r.get("name"), r.get("inn"), r.get("kpp"),
-                                                  r.get("ogrn"), r.get("address"), r.get("src")))
-                if res:
-                    lbl.config(text="найдено: %d" % len(res), foreground="#198754")
-                else:
-                    hint = "ничего не найдено"
-                    if not token(conn):
-                        hint += " · задайте токен DaData для поиска по всей базе"
-                    lbl.config(text=hint, foreground="#b02a37")
-            try:
-                w.after(0, done)
-            except Exception:
-                pass
-        threading.Thread(target=work, daemon=True).start()
+        def cb(res, errs):
+            rows["v"] = res
+            for r in res:
+                tv.insert("", tk.END, values=(r.get("name"), r.get("inn"), r.get("kpp"),
+                                              r.get("ogrn"), r.get("address"), r.get("src")))
+            if errs:
+                lbl.config(text=" | ".join(errs) + ("  ·  показано из справочника: %d" % len(res)
+                                                   if res else ""), foreground="#b02a37")
+            elif res:
+                lbl.config(text="найдено: %d" % len(res), foreground="#198754")
+            else:
+                lbl.config(text="ничего не найдено ни в справочнике, ни в DaData",
+                           foreground="#b8860b")
+        search_bg(w, conn, q, cb)
 
     def pick(ev=None):
         s = tv.selection()
@@ -281,33 +365,17 @@ def open_finder(parent, conn, on_pick):
         w.destroy()
         on_pick(r)
 
-    def set_tok():
-        win = tk.Toplevel(w)
-        win.title("Токен DaData")
-        win.geometry("560x170")
-        win.transient(w)
-        ttk.Label(win, text="Токен API DaData (suggestions):").pack(anchor="w", padx=12, pady=(12, 2))
-        te = ttk.Entry(win, width=64)
-        te.pack(padx=12)
-        te.insert(0, token(conn))
-        ttk.Label(win, foreground="#666", justify="left",
-                  text="Бесплатный токен: dadata.ru → Личный кабинет → API ключи.\n"
-                       "Хранится в transport_settings, общий с «ЗАКАЗ ТРАНСПОРТА»."
-                  ).pack(anchor="w", padx=12, pady=(6, 0))
-
-        def ok():
-            if save_token(conn, te.get()):
-                messagebox.showinfo("Токен", "Сохранён. Повторите поиск.", parent=win)
-                win.destroy()
-        ttk.Button(win, text="Сохранить", command=ok).pack(pady=8)
-        win.grab_set()
-
     bar = ttk.Frame(w, padding=10); bar.pack(fill="x")
     ttk.Button(bar, text="Найти", command=run).pack(side=tk.LEFT, padx=3)
     ttk.Button(bar, text="Выбрать", command=pick).pack(side=tk.LEFT, padx=3)
-    ttk.Button(bar, text="Токен DaData", command=set_tok).pack(side=tk.LEFT, padx=12)
+    ttk.Button(bar, text="Токен DaData",
+               command=lambda: token_dialog(w, conn, after=run)).pack(side=tk.LEFT, padx=12)
     ttk.Button(bar, text="Закрыть", command=w.destroy).pack(side=tk.RIGHT, padx=3)
     e.bind("<Return>", run)
     tv.bind("<Double-1>", pick)
     w.bind("<Escape>", lambda ev: w.destroy())
+    tok = read_token(conn)
+    lbl.config(text=("Токен задан (%d символов). Введите название и нажмите «Найти»." % len(tok))
+               if tok else "Токен не задан — нажмите «Токен DaData».",
+               foreground="#666" if tok else "#b8860b")
     w.grab_set()
