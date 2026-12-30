@@ -74,12 +74,20 @@ def _plural(n, f):
 
 
 def rub_words(v):
-    total = int(round(float(v or 0) * 100))
+    """Рубли прописью. Отрицательные — со знаком, разложение по модулю."""
+    try:
+        f = float(v or 0)
+    except (TypeError, ValueError):
+        f = 0.0
+    if f != f or f in (float("inf"), float("-inf")):
+        f = 0.0
+    neg = f < 0
+    total = int(round(abs(f) * 100))
     rub, kop = total // 100, total % 100
     if rub == 0:
-        return "Ноль", 0, kop
+        return ("Минус ноль" if neg else "Ноль"), 0, kop
     groups, n = [], rub
-    while n:
+    while n > 0:
         groups.append(n % 1000)
         n //= 1000
     words = []
@@ -94,8 +102,11 @@ def rub_words(v):
             words.append(_plural(g, ("миллион", "миллиона", "миллионов")))
         elif i == 3:
             words.append(_plural(g, ("миллиард", "миллиарда", "миллиардов")))
-    s = " ".join(words)
-    return (s[0].upper() + s[1:]), rub, kop
+        elif i == 4:
+            words.append(_plural(g, ("триллион", "триллиона", "триллионов")))
+    txt = " ".join(words) or "ноль"
+    txt = ("Минус " + txt) if neg else (txt[0].upper() + txt[1:])
+    return txt, (-rub if neg else rub), kop
 
 
 def money(v):
@@ -109,6 +120,17 @@ def plain(v):
 def sum_words(v):
     w, r, k = rub_words(v)
     return "%s (%s) руб. %02d копеек" % ("{:,}".format(int(r)).replace(",", " "), w, k)
+
+
+def _safe_vat(vat):
+    """Ставка НДС как коэффициент, защищённая от деления на ноль."""
+    try:
+        v = float(vat or 0)
+    except (TypeError, ValueError):
+        v = 0.0
+    if v != v or v <= -0.999:
+        v = 0.0
+    return v
 
 
 def _pdate(s):
@@ -130,8 +152,10 @@ def pay_schedule(total, pr):
         for i in range(n):
             yy, mm = y + (m - 1 + i) // 12, (m - 1 + i) % 12 + 1
             dates.append("%02d.%02d.%04d" % (calendar.monthrange(yy, mm)[1], mm, yy))
-    n = len(dates)
-    total_k = int(round(float(total) * 100))
+    n = max(1, len(dates))
+    if not dates:
+        dates = [_pdate(pr.get("date")).strftime("%d.%m.%Y")]
+    total_k = int(round(float(total or 0) * 100))
     each = total_k // n
     out = []
     for i, dt in enumerate(dates):
@@ -158,7 +182,8 @@ def blocks(res, pr):
     """Единое описание документа: из него собирается и .docx, и текстовый просмотр."""
     total = float(pr.get("sum") or res.get("contract_sum") or 0)
     vat_pct = res["vat"] * 100
-    vat_sum = total - total / (1 + res["vat"]) if res["vat"] else 0.0
+    _v = _safe_vat(res.get("vat"))
+    vat_sum = total - total / (1 + _v) if _v else 0.0
     d = _pdate(pr.get("date"))
     datestr = "«%02d» %s %d г." % (d.day, MONTHS[d.month - 1], d.year)
     num = pr.get("num") or "б/н"
@@ -290,7 +315,7 @@ def blocks(res, pr):
         sp.append([name, ("%g" % q), money(s / q if q else s), money(s), dl])
     sp.append(["Итого:", "", "", money(tot), ""])
     sp.append(["в том числе НДС %g%%" % vat_pct, "", "",
-               money(tot - tot / (1 + res["vat"]) if res["vat"] else 0), ""])
+               money(tot - tot / (1 + _v) if _v else 0), ""])
     B.append(("table", sp, [3600, 800, 1700, 1700, 1700], True))
     B += [("h2", "ПОДПИСИ СТОРОН"),
           ("table", [["ЗАКАЗЧИК: ООО «ВЕКТОР ГРУПП»\nРуководитель отдела автоматизации\n\n"

@@ -107,7 +107,7 @@ class AmisContractDialog(tk.Toplevel):
             tv.heading(k, text=t)
             tv.column(k, width=wd, anchor="w" if k == "name" else "e")
         vs = ttk.Scrollbar(wrap, orient=tk.VERTICAL, command=tv.yview)
-        tv.configure(yscroll=vs.set)
+        tv.configure(yscrollcommand=vs.set)
         tv.pack(side=tk.LEFT, fill="both", expand=True)
         vs.pack(side=tk.RIGHT, fill="y")
 
@@ -231,7 +231,7 @@ class AmisContractDialog(tk.Toplevel):
         wrap = ttk.Frame(w); wrap.pack(fill="both", expand=True, padx=10)
         lb = tk.Listbox(wrap, exportselection=False)
         vs = ttk.Scrollbar(wrap, orient=tk.VERTICAL, command=lb.yview)
-        lb.configure(yscroll=vs.set)
+        lb.configure(yscrollcommand=vs.set)
         lb.pack(side=tk.LEFT, fill="both", expand=True)
         vs.pack(side=tk.RIGHT, fill="y")
 
@@ -561,7 +561,7 @@ class AmisContractDialog(tk.Toplevel):
             tv.insert("", tk.END, values=total, tags=("sum",))
             tv.tag_configure("sum", background="#e8f0fe", font=("Arial", 9, "bold"))
         vs = ttk.Scrollbar(f, orient=tk.VERTICAL, command=tv.yview)
-        tv.configure(yscroll=vs.set)
+        tv.configure(yscrollcommand=vs.set)
         tv.pack(side=tk.LEFT, fill="both", expand=True)
         vs.pack(side=tk.RIGHT, fill="y")
         return tv
@@ -620,7 +620,7 @@ class AmisContractDialog(tk.Toplevel):
         right_wrap.pack_propagate(False)
         _cv = tk.Canvas(right_wrap, highlightthickness=0, width=452)
         _sb = ttk.Scrollbar(right_wrap, orient=tk.VERTICAL, command=_cv.yview)
-        _cv.configure(yscroll=_sb.set)
+        _cv.configure(yscrollcommand=_sb.set)
         _sb.pack(side=tk.RIGHT, fill="y")
         _cv.pack(side=tk.LEFT, fill="both", expand=True)
         right = ttk.Frame(_cv)
@@ -1350,7 +1350,7 @@ class AmisContractDialog(tk.Toplevel):
         wrap.pack(fill="both", expand=True)
         txt = tk.Text(wrap, wrap=tk.WORD, height=20)
         vs = ttk.Scrollbar(wrap, orient=tk.VERTICAL, command=txt.yview)
-        txt.configure(yscroll=vs.set)
+        txt.configure(yscrollcommand=vs.set)
         txt.pack(side=tk.LEFT, fill="both", expand=True)
         vs.pack(side=tk.RIGHT, fill="y")
 
