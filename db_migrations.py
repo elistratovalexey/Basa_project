@@ -4,6 +4,7 @@
 NEEDED = [
     ("warehouse_items", "barcode", "TEXT DEFAULT ''"),
     ("orders", "partial_received", "INTEGER DEFAULT 0"),
+    ("projects", "legal_entity", "TEXT DEFAULT ''"),
 ]
 
 

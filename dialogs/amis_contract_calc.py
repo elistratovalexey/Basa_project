@@ -694,6 +694,15 @@ def doc_params(conn, cid):
             d.update(json.loads(r[2] or "{}"))
         except Exception:
             pass
+    try:
+        proj = doc_project(cid, conn)
+        ent, addr = project_entity(conn, proj)
+        if ent and not str(d.get("object") or "").strip():
+            d["object"] = ent
+        if addr and not str(d.get("address") or "").strip():
+            d["address"] = addr
+    except Exception:
+        pass
     return d
 
 
@@ -949,3 +958,23 @@ def contract_amount(amis_cost, margin, share, vat):
     """Сумма договора с АМИС = расходы АМИС + доля маржи АМИС × маржа."""
     net = num(amis_cost) + num(share) * num(margin)
     return {"net": net, "vat": net * num(vat), "total": net * (1.0 + num(vat))}
+
+
+def project_entity(conn, project):
+    """Юридическое лицо и адрес проекта."""
+    try:
+        r = conn.execute("SELECT legal_entity, delivery_address FROM projects WHERE name=?",
+                         (project,)).fetchone()
+        return ((r[0] or "") if r else "", (r[1] or "") if r else "")
+    except Exception:
+        try:
+            r = conn.execute("SELECT delivery_address FROM projects WHERE name=?",
+                             (project,)).fetchone()
+            return ("", (r[0] or "") if r else "")
+        except Exception:
+            return ("", "")
+
+
+def doc_project(cid, conn):
+    r = conn.execute("SELECT project_name FROM amis_contracts WHERE id=?", (cid,)).fetchone()
+    return (r[0] if r else "") or ""

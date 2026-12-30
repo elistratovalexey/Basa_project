@@ -100,6 +100,20 @@ tk.Toplevel.grab_set = _safe_toplevel_grab_set
 
 
 class ProjectManagerApp:
+    def _save_legal_entity(self):
+        """Юридическое лицо текущего проекта."""
+        if not getattr(self, "current_project", None):
+            return
+        w = getattr(self, "entry_legal_entity", None)
+        if w is None:
+            return
+        try:
+            val = w.get().strip()
+        except Exception:
+            return
+        fn = getattr(self.db_manager, "set_project_legal_entity", None)
+        if callable(fn):
+            fn(self.current_project, val)
     def open_amis_contract(self):
         """Договор АМИС: продажа, себестоимость, маржа."""
         try:
@@ -626,9 +640,14 @@ class ProjectManagerApp:
                    command=self.open_project_dir).grid(row=2, column=2, padx=5)
         ttk.Button(frame_project, text="Настройки",
                    command=self.open_settings).grid(row=2, column=3, padx=5)
-        ttk.Label(frame_project, text="Адрес доставки:").grid(row=3, column=0, sticky="w", pady=5)
+        ttk.Label(frame_project, text="Юридическое лицо:").grid(row=3, column=0, sticky="w", pady=5)
+        self.entry_legal_entity = ttk.Entry(frame_project, width=60)
+        self.entry_legal_entity.grid(row=3, column=1, columnspan=3, sticky="ew", padx=5)
+        self.entry_legal_entity.bind("<FocusOut>", lambda e: self._save_legal_entity())
+        self.entry_legal_entity.bind("<Return>", lambda e: self._save_legal_entity())
+        ttk.Label(frame_project, text="Адрес доставки:").grid(row=4, column=0, sticky="w", pady=5)
         self.entry_delivery_address = ttk.Entry(frame_project, width=60)
-        self.entry_delivery_address.grid(row=3, column=1, columnspan=3, sticky="ew", padx=5)
+        self.entry_delivery_address.grid(row=4, column=1, columnspan=3, sticky="ew", padx=5)
 
         frame_log = ttk.LabelFrame(self.root, text="Журнал", padding=5)
         frame_log.pack(side=tk.BOTTOM, fill="x", padx=10, pady=(0, 5))
@@ -1020,6 +1039,7 @@ class ProjectManagerApp:
             "work_unit": self.combo_work_unit.get(),
             "delivery_address": self.entry_delivery_address.get(),
         })
+        self._save_legal_entity()
 
     def prev_project(self):
         names = list(self.combo_projects["values"])
@@ -1133,6 +1153,9 @@ class ProjectManagerApp:
         self.combo_contract_currency.set(data.get("contract_currency", "") or CURRENCIES[0])
         self.entry_delivery_address.delete(0, tk.END)
         self.entry_delivery_address.insert(0, data.get("delivery_address", "") or "")
+        if hasattr(self, "entry_legal_entity"):
+            self.entry_legal_entity.delete(0, tk.END)
+            self.entry_legal_entity.insert(0, data.get("legal_entity", "") or "")
 
         self.finances_tab.load_payments()
         self.specification_tab.load_specifications()

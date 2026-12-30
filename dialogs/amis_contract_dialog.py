@@ -20,6 +20,36 @@ except ImportError:
 class AmisContractDialog(tk.Toplevel):
 
 
+
+    def entity_from_project(self):
+        """Объект = юридическое лицо проекта, адрес = адрес доставки проекта."""
+        if not self._cid:
+            return
+        import json as _json
+        r = self.conn.execute("SELECT project_name, doc_params FROM amis_contracts WHERE id=?",
+                              (self._cid,)).fetchone()
+        proj = (r[0] if r else "") or ""
+        ent, addr = K.project_entity(self.conn, proj)
+        if not ent and not addr:
+            messagebox.showinfo("Проект",
+                                "В проекте «%s» не заполнены юридическое лицо и адрес доставки.\n"
+                                "Заполните их на главном экране." % proj, parent=self)
+            return
+        try:
+            d = _json.loads((r[1] if r else "") or "{}")
+        except Exception:
+            d = {}
+        if ent:
+            d["object"] = ent
+        if addr:
+            d["address"] = addr
+        self.conn.execute("UPDATE amis_contracts SET doc_params=? WHERE id=?",
+                          (_json.dumps(d, ensure_ascii=False), self._cid))
+        self.conn.commit()
+        self.reload()
+        messagebox.showinfo("Подставлено",
+                            "Объект (заказчик работ): %s\nАдрес выполнения работ: %s"
+                            % (ent or "—", addr or "—"), parent=self)
     def _role_pick(self, title, initial, on_ok):
         w = tk.Toplevel(self)
         w.title(title)
@@ -1227,6 +1257,8 @@ class AmisContractDialog(tk.Toplevel):
         ttk.Button(bar, text="Создать / пересоздать договор", command=self.make_doc).pack(side=tk.LEFT, padx=3)
         ttk.Button(bar, text="Открыть в Word", command=self.open_doc).pack(side=tk.LEFT, padx=3)
         ttk.Button(bar, text="Параметры договора", command=self.doc_params).pack(side=tk.LEFT, padx=3)
+        ttk.Button(bar, text="Объект и адрес из проекта",
+                   command=self.entity_from_project).pack(side=tk.LEFT, padx=3)
         upd_warn()
         fill_text()
 
