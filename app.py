@@ -100,6 +100,58 @@ tk.Toplevel.grab_set = _safe_toplevel_grab_set
 
 
 class ProjectManagerApp:
+    def _legal_wire_search(self):
+        """Подсказки по названию юрлица."""
+        try:
+            from dialogs.entity_search import Suggest
+            self._legal_suggest = Suggest(self.entry_legal_entity, self.db_manager.conn,
+                                        self._legal_picked)
+        except Exception as e:
+            print("[entity_search]", e)
+
+    def _legal_picked(self, item):
+        """Выбрана организация из подсказок."""
+        try:
+            from dialogs.entity_search import remember, inn_valid
+            remember(self.db_manager.conn, item)
+        except Exception:
+            inn_valid = lambda v: True
+        self.entry_legal_entity.delete(0, tk.END)
+        self.entry_legal_entity.insert(0, item.get("name") or "")
+        if hasattr(self, "entry_legal_inn"):
+            self.entry_legal_inn.delete(0, tk.END)
+            self.entry_legal_inn.insert(0, item.get("inn") or "")
+            self._legal_inn_color()
+        self._save_legal_entity()
+        try:
+            self.log_action("Юрлицо проекта: %s · ИНН %s" % (
+                item.get("name") or "", item.get("inn") or ""))
+        except Exception:
+            pass
+
+    def _legal_find(self):
+        """Окно поиска юрлица с ИНН."""
+        try:
+            from dialogs.entity_search import open_finder
+        except ImportError as e:
+            messagebox.showerror("Поиск", "Модуль недоступен: " + str(e))
+            return
+        open_finder(self.root, self.db_manager.conn, self._legal_picked)
+
+    def _legal_inn_color(self):
+        w = getattr(self, "entry_legal_inn", None)
+        if w is None:
+            return
+        v = w.get().strip()
+        if not v:
+            w.configure(foreground="black")
+            return
+        try:
+            from dialogs.entity_search import inn_valid
+            okk = inn_valid(v)
+        except Exception:
+            okk = len(v) in (10, 12)
+        w.configure(foreground="#198754" if okk else "#b02a37")
     def _save_legal_entity(self):
         """Юридическое лицо текущего проекта."""
         if not getattr(self, "current_project", None):
@@ -114,6 +166,13 @@ class ProjectManagerApp:
         fn = getattr(self.db_manager, "set_project_legal_entity", None)
         if callable(fn):
             fn(self.current_project, val)
+        wi = getattr(self, "entry_legal_inn", None)
+        fi = getattr(self.db_manager, "set_project_legal_inn", None)
+        if wi is not None and callable(fi):
+            try:
+                fi(self.current_project, wi.get().strip())
+            except Exception:
+                pass
     def open_amis_contract(self):
         """Договор АМИС: продажа, себестоимость, маржа."""
         try:
@@ -641,10 +700,21 @@ class ProjectManagerApp:
         ttk.Button(frame_project, text="Настройки",
                    command=self.open_settings).grid(row=2, column=3, padx=5)
         ttk.Label(frame_project, text="Юридическое лицо:").grid(row=3, column=0, sticky="w", pady=5)
-        self.entry_legal_entity = ttk.Entry(frame_project, width=60)
-        self.entry_legal_entity.grid(row=3, column=1, columnspan=3, sticky="ew", padx=5)
+        le_host = ttk.Frame(frame_project)
+        le_host.grid(row=3, column=1, sticky="ew", padx=5)
+        self.entry_legal_entity = ttk.Entry(le_host, width=46)
+        self.entry_legal_entity.pack(side=tk.LEFT, fill="x", expand=True)
         self.entry_legal_entity.bind("<FocusOut>", lambda e: self._save_legal_entity())
         self.entry_legal_entity.bind("<Return>", lambda e: self._save_legal_entity())
+        ttk.Button(le_host, text="🔍", width=3,
+                   command=self._legal_find).pack(side=tk.LEFT, padx=(4, 0))
+        ttk.Label(frame_project, text="ИНН:").grid(row=3, column=2, sticky="e", pady=5)
+        self.entry_legal_inn = ttk.Entry(frame_project, width=18)
+        self.entry_legal_inn.grid(row=3, column=3, sticky="w", padx=5)
+        self.entry_legal_inn.bind("<FocusOut>", lambda e: self._save_legal_entity())
+        self.entry_legal_inn.bind("<Return>", lambda e: self._save_legal_entity())
+        self.entry_legal_inn.bind("<KeyRelease>", lambda e: self._legal_inn_color())
+        self._legal_wire_search()
         ttk.Label(frame_project, text="Адрес доставки:").grid(row=4, column=0, sticky="w", pady=5)
         self.entry_delivery_address = ttk.Entry(frame_project, width=60)
         self.entry_delivery_address.grid(row=4, column=1, columnspan=3, sticky="ew", padx=5)
@@ -1156,6 +1226,10 @@ class ProjectManagerApp:
         if hasattr(self, "entry_legal_entity"):
             self.entry_legal_entity.delete(0, tk.END)
             self.entry_legal_entity.insert(0, data.get("legal_entity", "") or "")
+        if hasattr(self, "entry_legal_inn"):
+            self.entry_legal_inn.delete(0, tk.END)
+            self.entry_legal_inn.insert(0, data.get("legal_inn", "") or "")
+            self._legal_inn_color()
 
         self.finances_tab.load_payments()
         self.specification_tab.load_specifications()

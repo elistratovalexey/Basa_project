@@ -71,12 +71,34 @@ class DatabaseManager:
                   "Накладная", "Упаковочный лист", "Прочее")
     COUNTRIES = ("Россия", "Китай", "Турция", "Германия", "Италия", "США", "Прочее")
 
+    def set_project_legal_inn(self, name, inn):
+        """ИНН юридического лица проекта."""
+        try:
+            cols = {r[1] for r in self.conn.execute("PRAGMA table_info(projects)")}
+            if "legal_inn" not in cols:
+                self.conn.execute("ALTER TABLE projects ADD COLUMN legal_inn TEXT DEFAULT ''")
+            self.conn.execute("UPDATE projects SET legal_inn=? WHERE name=?",
+                              (str(inn or "").strip(), name))
+            self.conn.commit()
+            return True
+        except Exception as e:
+            print("[legal_inn]", e)
+            return False
+
+    def get_project_legal_inn(self, name):
+        try:
+            r = self.conn.execute("SELECT legal_inn FROM projects WHERE name=?", (name,)).fetchone()
+            return (r[0] if r else "") or ""
+        except Exception:
+            return ""
     def set_project_legal_entity(self, name, value):
         """Юридическое лицо проекта (заказчик работ по договору)."""
         try:
             cols = {r[1] for r in self.conn.execute("PRAGMA table_info(projects)")}
             if "legal_entity" not in cols:
                 self.conn.execute("ALTER TABLE projects ADD COLUMN legal_entity TEXT DEFAULT ''")
+            if "legal_inn" not in cols:
+                self.conn.execute("ALTER TABLE projects ADD COLUMN legal_inn TEXT DEFAULT ''")
             self.conn.execute("UPDATE projects SET legal_entity=? WHERE name=?",
                               (str(value or "").strip(), name))
             self.conn.commit()
