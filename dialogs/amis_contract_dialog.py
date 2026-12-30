@@ -369,7 +369,8 @@ class AmisContractDialog(tk.Toplevel):
         fill()
         w.grab_set()
     def _norm_fields(self, nm, with_salary=True):
-        f = [("city", "Город"), ("per_diem", "Командировочные ₽/сутки"),
+        f = [("finance_with_vat", "Суммы из Финансов с НДС (1=да, 0=нет)"),
+             ("city", "Город"), ("per_diem", "Командировочные ₽/сутки"),
              ("hotel", "Гостиница ₽/сутки"), ("taxi", "Такси ₽"), ("flight", "Перелёт ₽"),
              ("work_days_year", "Рабочих дней в году"),
              ("unforeseen_pct", "Непредвиденные расходы, %"),
@@ -471,7 +472,7 @@ class AmisContractDialog(tk.Toplevel):
         top.pack(fill="x", padx=10, pady=4)
         cols = ("project", "sell", "cost", "margin", "cnet", "cvat", "rate", "date")
         self.tree = ttk.Treeview(top, columns=cols, show="headings", height=6, style="Ac.Treeview")
-        for c, t, w in (("project", "Проект", 200), ("sell", "Сумма продажи", 150),
+        for c, t, w in (("project", "Проект", 200), ("sell", "Продажа б/НДС", 150),
                         ("cost", "Себестоимость", 150), ("margin", "Маржа", 150),
                         ("cnet", "Договор АМИС б/НДС", 160),
                         ("cvat", "Договор АМИС с НДС", 160),
@@ -1148,9 +1149,10 @@ class AmisContractDialog(tk.Toplevel):
         info = ttk.Frame(f)
         info.pack(side=tk.TOP, fill="x", pady=(0, 6))
         ttk.Label(info, foreground="#0a58ca", justify="left",
-                  text="Себестоимость Вектор: %s   ·   Себестоимость АМИС: %s   ·   "
+                  text="Продажа б/НДС %s · с НДС %s   ·   Себест. Вектор %s · АМИС %s   ·   "
                        "Договор АМИС = расходы АМИС + %g%% маржи = %s (с НДС %s)"
-                       % (K.money(res.get("vector_cost")), K.money(res.get("amis_cost")),
+                       % (K.money(res.get("sell")), K.money(res.get("sell", 0) * k),
+                          K.money(res.get("vector_cost")), K.money(res.get("amis_cost")),
                           res["norms"].get("amis_share", 50),
                           K.money(res.get("contract_net")), K.money(res.get("contract_sum")))
                   ).pack(side=tk.LEFT)

@@ -20,6 +20,7 @@ DEF_NORMS = {
                   "Конструктор": 9583, "Инженер-технолог": 11057,
                   "Электронщик": 11057},
     "norm_day_price": 6581.0, "amis_share": 50.0, "delivery": 400000.0, "orders_coef": 1.8,
+    "finance_with_vat": 1,
     "sell_source": "contract",
 }
 
@@ -351,7 +352,8 @@ def calc(conn, db, cid):
     sell_src = "input"
     mode = str(nm.get("sell_source") or "contract")
     if mode != "input":
-        fs, frows = finance_sums(conn, db, project, ct.get("rate_date") or "")
+        fs, frows = finance_sums(conn, db, project, ct.get("rate_date") or "",
+                                 vat=vat, with_vat=num(nm.get("finance_with_vat"), 1) > 0)
         order = [mode] + [m for m in ("contract", "payments", "spec", "paid") if m != mode]
         for m in order:
             if fs.get(m):
@@ -710,8 +712,12 @@ SELL_SOURCES = [("contract", "Договор (Финансы)"),
 SELL_LABEL = dict(SELL_SOURCES)
 
 
-def finance_sums(conn, db, project, rate_date=""):
-    """Суммы продажи из вкладки «Финансы» и связанных таблиц, в рублях."""
+def finance_sums(conn, db, project, rate_date="", vat=0.0, with_vat=True):
+    """Суммы продажи из «Финансов», приведённые к БЕЗ НДС.
+
+    Договор и платежи в «Финансах» хранятся с НДС — делим на (1 + НДС).
+    Спецификация (план продажи) уже без НДС — не трогаем.
+    """
     out = {"contract": 0.0, "payments": 0.0, "paid": 0.0, "spec": 0.0}
     rows = {k: [] for k in out}
     try:
@@ -721,11 +727,16 @@ def finance_sums(conn, db, project, rate_date=""):
     if not pid:
         return out, rows
 
-    def rub(v, cur):
+    _k = (1.0 + num(vat)) if with_vat else 1.0
+    if _k <= 0:
+        _k = 1.0
+
+    def rub(v, cur, gross=False):
         try:
-            return float(v or 0) * db.get_rate(cur, rate_date)
+            x = float(v or 0) * db.get_rate(cur, rate_date)
         except Exception:
-            return float(v or 0)
+            x = float(v or 0)
+        return x / _k if gross else x
 
     def cols(t):
         try:
@@ -740,7 +751,7 @@ def finance_sums(conn, db, project, rate_date=""):
         amt = num(d.get("contract_amount"))
         cur = d.get("contract_currency") or "RUB"
         if amt > 0:
-            v = rub(amt, cur)
+            v = rub(amt, cur, gross=True)
             out["contract"] = v
             rows["contract"].append(("Договор", "Сумма договора (Финансы)", 1, v, 0.0, v))
 
@@ -751,7 +762,7 @@ def finance_sums(conn, db, project, rate_date=""):
             a = num(d.get("amount"))
             if a <= 0:
                 continue
-            v = rub(a, d.get("currency"))
+            v = rub(a, d.get("currency"), gross=True)
             out["payments"] += v
             rows["payments"].append(("Финансы", "Платёж №%s от %s" % (
                 d.get("number"), pdate(d.get("date"))), 1, v, 0.0, v))
