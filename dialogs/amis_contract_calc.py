@@ -280,7 +280,7 @@ def fix_rate(conn, db, cid, project, log=None):
     return d, rates.get("EUR", 0.0)
 
 
-def project_costs(db, conn, project, date_str=""):
+def project_costs(db, conn, project, date_str="", vat=0.0):
     """Расходы: Заказы → ВЕКТОР (× коэф), Закупки Россия → по плательщику."""
     out = {"vector_orders": 0.0, "vector_specs": 0.0, "amis_specs": 0.0, "rows": []}
     try:
@@ -310,13 +310,20 @@ def project_costs(db, conn, project, date_str=""):
         from dialogs.pru_inline import payer_get
     except Exception:
         payer_get = lambda *a: ""
-    for s in c.execute("SELECT id,supplier,name,total,quantity,price,currency,note "
-                       "FROM purchase_specifications WHERE project_id=?", (pid,)):
+    spec_cols = {r[1] for r in c.execute("PRAGMA table_info(purchase_specifications)")}
+    has_nv = "total_no_vat" in spec_cols
+    sel = ("SELECT id,supplier,name,total," + ("total_no_vat," if has_nv else "") +
+           "quantity,price,currency,note FROM purchase_specifications WHERE project_id=?")
+    for s in c.execute(sel, (pid,)):
         d = dict(s)
-        v = num(d.get("total")) or num(d.get("quantity")) * num(d.get("price"))
-        if v <= 0:
+        gross = num(d.get("total")) or num(d.get("quantity")) * num(d.get("price"))
+        if gross <= 0:
             continue
-        rv = rub(v, d.get("currency"))
+        # total хранится С НДС: берём total_no_vat, иначе снимаем НДС делением
+        net = num(d.get("total_no_vat"))
+        if net <= 0:
+            net = gross / (1.0 + num(vat))
+        rv = rub(net, d.get("currency"))
         try:
             payer = payer_get(conn, project, d.get("id")) or ""
         except Exception:
@@ -380,7 +387,7 @@ def calc(conn, db, cid):
         t = sheet_total(sheet_data(s), nm)
         amis_sheets += t["total"]
         costs.append((s["name"], t))
-    pc = project_costs(db, conn, project, ct.get("rate_date") or "")
+    pc = project_costs(db, conn, project, ct.get("rate_date") or "", vat=vat)
     C = amis_sheets + pc["vector_orders"] + pc["vector_specs"] + pc["amis_specs"]
     D = num(nm.get("delivery"))
     p = num(nm.get("sales_pct"), 60) / 100.0
@@ -684,6 +691,11 @@ def doc_params(conn, cid):
             d["object"] = ent
         if addr and not str(d.get("address") or "").strip():
             d["address"] = addr
+    except Exception:
+        pass
+    try:
+        from dialogs.amis_contract_doc import apply_signer as _as
+        d = _as(d)
     except Exception:
         pass
     return d
