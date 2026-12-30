@@ -21,6 +21,167 @@ class AmisContractDialog(tk.Toplevel):
 
 
 
+
+    # ================= расшифровка расходов =================
+    def _cost_groups(self, res, owner, detail=False):
+        """Группы расходов: (заголовок, строки, итог). Строка = (наименование, кол-во, цена, сумма)."""
+        groups = []
+        pc = res["proj"]
+        if owner == "АМИС":
+            for name, t in res["cost_sheets"]:
+                rows = [(n, q, p, v) for n, q, p, v in t["rows"]]
+                if detail and t.get("staff_rows"):
+                    for role, cnt, days, rate, val in t["staff_rows"]:
+                        rows.append(("Персонал · %s (%g×%g дн.)" % (role, cnt, days), 1, rate, val))
+                elif t["staff"]:
+                    rows.append(("Расходы на персонал", 1, t["staff"], t["staff"]))
+                if detail and t.get("trip_rows"):
+                    for lab, dd, pp, rate, val in t["trip_rows"]:
+                        rows.append(("Командировка · %s" % lab, 1, rate, val))
+                elif t["trip"]:
+                    rows.append(("Командировки", 1, t["trip"], t["trip"]))
+                rows.append(("Непредвиденные %g%%" % t["pct"], 1, t["unforeseen"], t["unforeseen"]))
+                groups.append(("Лист «%s»" % name, rows, t["total"]))
+            rows = [(nm, 1, v, v) for own, kind, nm, v in pc["rows"] if own == "АМИС"]
+            groups.append(("Закупки РФ · АМИС", rows, pc["amis_specs"]))
+        else:
+            coef = 1.8
+            try:
+                coef = self.db.get_orders_cost_coef(res["project"])
+            except Exception:
+                pass
+            orders = [(nm, 1, v, v) for own, kind, nm, v in pc["rows"]
+                      if own == "ВЕКТОР" and kind == "Заказ"]
+            specs = [(nm, 1, v, v) for own, kind, nm, v in pc["rows"]
+                     if own == "ВЕКТОР" and kind != "Заказ"]
+            groups.append(("Заказы ВЕКТОР × %g" % coef, orders, pc["vector_orders"]))
+            groups.append(("Закупки РФ · ВЕКТОР", specs, pc["vector_specs"]))
+            R, D = res["sales_cost"], res["delivery"]
+            groups.append(("Расходы на продажу и доставка",
+                           [("Расходы на продажу %g%% от маржи" % (res["sales_pct"] * 100), 1, R, R),
+                            ("Доставка", 1, D, D)], R + D))
+        return groups
+
+    def _costs_window(self, owner):
+        if not self._cid:
+            messagebox.showwarning("Внимание", "Выберите договор в таблице", parent=self)
+            return
+        res = K.calc(self.conn, self.db, self._cid)
+        k = 1 + res["vat"]
+        base = res["amis_cost"] if owner == "АМИС" else res["vector_cost"]
+        extra = 0.0 if owner == "АМИС" else res["sales_cost"] + res["delivery"]
+        total = base + extra
+
+        w = tk.Toplevel(self)
+        w.title("Расходы %s — %s" % (owner, res["project"]))
+        w.geometry("1200x740")
+        w.transient(self)
+        w.total_value = total
+
+        head = ttk.Frame(w, padding=(10, 8)); head.pack(fill="x")
+        ttk.Label(head, text="Расходы %s · проект %s" % (owner, res["project"]),
+                  font=("Arial", 11, "bold")).pack(side=tk.LEFT)
+        ttk.Label(head, foreground="#0a58ca",
+                  text="Итого без НДС: %s   ·   с НДС %g%%: %s"
+                       % (K.money(total), res["vat"] * 100, K.money(total * k))
+                  ).pack(side=tk.LEFT, padx=16)
+        v_detail = tk.BooleanVar(value=False)
+        ttk.Checkbutton(head, text="Подробно (персонал и командировки)",
+                        variable=v_detail, command=lambda: fill()).pack(side=tk.RIGHT)
+
+        info = ttk.Label(w, foreground="#666", justify="left", wraplength=1160,
+                         text=("Себестоимость АМИС = включённые листы затрат + закупки РФ по плательщику АМИС."
+                               if owner == "АМИС" else
+                               "Себестоимость Вектор = заказы × коэффициент + закупки РФ; "
+                               "расходы на продажу и доставка показаны отдельно и в себестоимость строк не входят."))
+        info.pack(anchor="w", padx=12)
+
+        body = ttk.Frame(w, padding=(10, 6)); body.pack(fill="both", expand=True)
+        cols = ("src", "name", "qty", "price", "sum", "sumvat")
+        tv = ttk.Treeview(body, columns=cols, show="headings", height=22)
+        for c, t, wd in (("src", "Источник", 190), ("name", "Наименование", 400),
+                         ("qty", "Кол-во", 70), ("price", "Цена б/НДС", 140),
+                         ("sum", "Сумма б/НДС", 150), ("sumvat", "Сумма с НДС", 150)):
+            tv.heading(c, text=t)
+            tv.column(c, width=wd, anchor="w" if c in ("src", "name") else "e")
+        vs = ttk.Scrollbar(body, orient=tk.VERTICAL, command=tv.yview)
+        hs = ttk.Scrollbar(body, orient=tk.HORIZONTAL, command=tv.xview)
+        tv.configure(yscrollcommand=vs.set, xscrollcommand=hs.set)
+        tv.grid(row=0, column=0, sticky="nsew")
+        vs.grid(row=0, column=1, sticky="ns")
+        hs.grid(row=1, column=0, sticky="ew")
+        body.grid_rowconfigure(0, weight=1); body.grid_columnconfigure(0, weight=1)
+        tv.tag_configure("grp", background="#e8f0fe", font=("Arial", 9, "bold"))
+        tv.tag_configure("sub", background="#f4f6f8")
+        tv.tag_configure("tot", background="#d0e0f0", font=("Arial", 10, "bold"))
+
+        def fill():
+            for i in tv.get_children():
+                tv.delete(i)
+            groups = self._cost_groups(res, owner, v_detail.get())
+            w.groups = groups
+            for title, rows, sub in groups:
+                tv.insert("", tk.END, values=(title, "", "", "", K.money(sub),
+                                              K.money(sub * k)), tags=("grp",))
+                if not rows:
+                    tv.insert("", tk.END, values=("", "— нет строк —", "", "", "", ""))
+                for nm, q, p, v in rows:
+                    tv.insert("", tk.END, values=("", nm, ("%g" % q), K.money(p),
+                                                  K.money(v), K.money(v * k)))
+                tv.insert("", tk.END, values=("", "Итого по группе", "", "",
+                                              K.money(sub), K.money(sub * k)), tags=("sub",))
+            tv.insert("", tk.END, values=("ИТОГО", owner, "", "", K.money(total),
+                                          K.money(total * k)), tags=("tot",))
+
+        def export():
+            p = filedialog.asksaveasfilename(parent=w, defaultextension=".xlsx",
+                                             initialfile="Расходы_%s_%s.xlsx" % (owner, res["project"]))
+            if not p:
+                return
+            try:
+                import openpyxl
+                from openpyxl.styles import Font
+                wb = openpyxl.Workbook(); ws = wb.active
+                ws.title = ("Расходы " + owner)[:31]
+                ws.append(["Расходы", owner, "Проект", res["project"]])
+                ws.append(["НДС, %", res["vat"] * 100])
+                ws.append([])
+                ws.append(["Источник", "Наименование", "Кол-во", "Цена б/НДС",
+                           "Сумма б/НДС", "Сумма с НДС"])
+                for c in ws[ws.max_row]:
+                    c.font = Font(bold=True)
+                for title, rows, sub in w.groups:
+                    ws.append([title, "", "", "", round(sub, 2), round(sub * k, 2)])
+                    for c in ws[ws.max_row]:
+                        c.font = Font(bold=True)
+                    for nm, q, pr, v in rows:
+                        ws.append(["", nm, q, round(pr, 2), round(v, 2), round(v * k, 2)])
+                ws.append(["ИТОГО", "", "", "", round(total, 2), round(total * k, 2)])
+                for c in ws[ws.max_row]:
+                    c.font = Font(bold=True)
+                for col, wd in (("A", 26), ("B", 56), ("C", 10), ("D", 18), ("E", 18), ("F", 18)):
+                    ws.column_dimensions[col].width = wd
+                wb.save(p)
+            except Exception as e:
+                messagebox.showerror("Экспорт", str(e), parent=w)
+                return
+            if messagebox.askyesno("Экспорт", "Сохранено:\n%s\n\nОткрыть?" % p, parent=w):
+                try:
+                    os.startfile(p)
+                except Exception:
+                    pass
+
+        bar = ttk.Frame(w, padding=(10, 4, 10, 10)); bar.pack(fill="x")
+        ttk.Button(bar, text="Экспорт в Excel", command=export).pack(side=tk.LEFT, padx=3)
+        ttk.Button(bar, text="Обновить", command=fill).pack(side=tk.LEFT, padx=3)
+        ttk.Button(bar, text="Закрыть", command=w.destroy).pack(side=tk.RIGHT, padx=3)
+        fill()
+        w.bind("<Escape>", lambda e: w.destroy())
+        try:
+            w.grab_set()
+        except tk.TclError:
+            pass
+        return w
     def entity_from_project(self):
         """Объект = юридическое лицо проекта, адрес = адрес доставки проекта."""
         if not self._cid:
@@ -327,6 +488,10 @@ class AmisContractDialog(tk.Toplevel):
         sb = ttk.Frame(nb); sb.pack(fill="x")
         ttk.Button(sb, text="Добавить вкладку", command=self.add_sheet).pack(side=tk.LEFT, padx=3)
         ttk.Button(sb, text="Удалить вкладку", command=self.del_sheet).pack(side=tk.LEFT, padx=3)
+        ttk.Button(sb, text="Расходы АМИС",
+                   command=lambda: self._costs_window("АМИС")).pack(side=tk.LEFT, padx=(10, 3))
+        ttk.Button(sb, text="Расходы Вектор",
+                   command=lambda: self._costs_window("ВЕКТОР")).pack(side=tk.LEFT, padx=3)
         self.v_enabled = tk.BooleanVar(value=True)
         ttk.Checkbutton(sb, text="Включать в расчёт", variable=self.v_enabled,
                         command=self.toggle).pack(side=tk.LEFT, padx=12)
