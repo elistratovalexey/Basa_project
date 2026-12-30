@@ -361,7 +361,7 @@ def blocks(res, pr):
                       "________________ " + pr["sign_customer"],
                       "ПОДРЯДЧИК: ООО «ПК «АМИС»\nГенеральный директор\n\n"
                       "________________ " + pr["sign_contractor"]]], [4750, 4750])]
-    return B
+    return _style_blocks(B)
 
 
 def to_text(B):
@@ -372,7 +372,7 @@ def to_text(B):
             out.append("\n" + "─" * 70 + "\n")
         elif kind in ("h1", "h2"):
             out.append(("\n" if kind == "h1" else "") + b[1].upper() + "\n")
-        elif kind == "p":
+        elif kind in ("p", "pright"):
             out.append(b[1])
         elif kind == "table":
             for row in b[1]:
@@ -411,10 +411,13 @@ def _para(text="", bold=False, size=21, align=None, before=0, after=60):
     return "<w:p>%s%s</w:p>" % (ppr, _run(text, bold, size) if text != "" else "")
 
 
-def _tbl(rows, widths, header=False):
+def _tbl(rows, widths, header=False, border=True, aligns=None):
+    """Таблица. border=False — без рамок; aligns — строка или список по столбцам."""
     grid = "".join('<w:gridCol w:w="%d"/>' % w for w in widths)
+    kind = "single" if border else "nil"
     borders = "<w:tblBorders>" + "".join(
-        '<w:%s w:val="single" w:sz="6" w:space="0" w:color="808080"/>' % k
+        '<w:%s w:val="%s"%s/>' % (
+            k, kind, ' w:sz="6" w:space="0" w:color="808080"' if border else "")
         for k in ("top", "left", "bottom", "right", "insideH", "insideV")) + "</w:tblBorders>"
     pr = '<w:tblPr><w:tblW w:w="0" w:type="auto"/>%s<w:tblLayout w:type="fixed"/></w:tblPr>' % borders
     trs = ""
@@ -427,8 +430,15 @@ def _tbl(rows, widths, header=False):
             if hd:
                 tcpr += '<w:shd w:val="clear" w:color="auto" w:fill="EFEFEF"/>'
             tcpr += '<w:vAlign w:val="center"/></w:tcPr>'
-            tcs += "<w:tc>%s%s</w:tc>" % (tcpr, _para(v, bold=hd, size=19,
-                                                      align="center" if hd else None, after=20))
+            if hd:
+                al = "center"
+            elif isinstance(aligns, str):
+                al = aligns
+            elif isinstance(aligns, (list, tuple)) and ci < len(aligns):
+                al = aligns[ci]
+            else:
+                al = None
+            tcs += "<w:tc>%s%s</w:tc>" % (tcpr, _para(v, bold=hd, size=19, align=al, after=20))
         trs += "<w:tr>%s</w:tr>" % tcs
     return "<w:tbl>%s%s%s</w:tbl>" % (pr, grid, trs)
 
@@ -444,8 +454,12 @@ def to_docx(path, B):
         elif k == "p":
             body.append(_para(b[1], size=21, align="both"))
         elif k == "table":
-            body.append(_tbl(b[1], b[2], header=(len(b) > 3 and b[3])))
+            opts = b[4] if len(b) > 4 and isinstance(b[4], dict) else {}
+            body.append(_tbl(b[1], b[2], header=(len(b) > 3 and b[3]),
+                             border=opts.get("border", True), aligns=opts.get("align")))
             body.append(_para("", after=60))
+        elif k == "pright":
+            body.append(_para(b[1], size=21, align="right"))
         elif k == "pagebreak":
             body.append('<w:p><w:r><w:br w:type="page"/></w:r></w:p>')
     sect = ('<w:sectPr><w:pgSz w:w="11906" w:h="16838"/>'
@@ -607,3 +621,34 @@ def _dstr(v):
         except ValueError:
             pass
     return t
+
+
+def _style_blocks(B):
+    """Оформление: город/дата и реквизиты без рамок, даты вправо,
+    график платежей по центру, спецификация — столбцы 2..5 по центру."""
+    out = []
+    for b in B:
+        if b and b[0] == "table":
+            rows = b[1]
+            widths = list(b[2])
+            header = b[3] if len(b) > 3 else False
+            opts = dict(b[4]) if len(b) > 4 and isinstance(b[4], dict) else {}
+            flat = " ".join(str(c) for r in rows for c in r)
+            ncol = max((len(r) for r in rows), default=0)
+            low = flat.lower()
+            if ncol == 2 and len(rows) == 1 and ("заказчик" in low or "подрядчик" in low):
+                opts.update({"border": False, "align": ["left", "left"]})
+                widths = [5036, 5036]
+            elif ncol == 2 and len(rows) == 1:
+                opts.update({"border": False, "align": ["left", "right"]})
+                widths = [4800, 5272]
+            elif "№ платежа" in flat:
+                opts.update({"align": "center"})
+            elif "Наименование" in flat and ncol >= 5:
+                opts.update({"align": ["left"] + ["center"] * (ncol - 1)})
+            out.append(("table", rows, widths, header, opts))
+        elif b and b[0] == "p" and str(b[1]).strip().startswith("к Договору"):
+            out.append(("pright", b[1]))
+        else:
+            out.append(b)
+    return out
