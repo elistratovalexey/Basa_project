@@ -780,14 +780,15 @@ class AmisContractDialog(tk.Toplevel):
             ents[k] = e
             r += 1
 
-        ttk.Label(box, text="Роли · двойной клик по значению — изменить",
-                  foreground="#666").grid(row=r, column=0, columnspan=2, sticky="w", pady=(6, 2))
+        ttk.Label(box, text="Двойной клик: «Тип сотрудника» или заголовок — сменить категорию, "
+                            "числа — изменить", foreground="#666", wraplength=430,
+                  justify="left").grid(row=r, column=0, columnspan=2, sticky="w", pady=(6, 2))
         r += 1
-        LAB = {"people": "Кол-во человек", "days": "Кол-во дней",
-               "sal": "ЗП", "rate": "ЗП ₽/сутки"}
+        LAB = {"role": "Тип сотрудника", "people": "Кол-во человек",
+               "days": "Кол-во дней", "sal": "ЗП", "rate": "ЗП ₽/сутки"}
         cols = [("lab", "Показатель", 140)] + [("g%d" % i, g["role"], 84)
                                               for i, g in enumerate(groups)]
-        tv = ttk.Treeview(box, columns=[c[0] for c in cols], show="headings", height=4)
+        tv = ttk.Treeview(box, columns=[c[0] for c in cols], show="headings", height=5)
         for k, lab, w in cols:
             tv.heading(k, text=lab)
             tv.column(k, width=w, anchor="w" if k == "lab" else "e", stretch=(k == "lab"))
@@ -824,6 +825,10 @@ class AmisContractDialog(tk.Toplevel):
                 tv.delete(i)
             _t, _s, sals = calc()
             fmt = lambda v: ("%g" % v)
+            tv.insert("", tk.END, iid="role",
+                      values=[LAB["role"]] + [g["role"] for g in groups])
+            tv.tag_configure("role", background="#eef4fb")
+            tv.item("role", tags=("role",))
             tv.insert("", tk.END, iid="people", values=[LAB["people"]] + [fmt(v) for v in people])
             tv.insert("", tk.END, iid="days", values=[LAB["days"]] + [fmt(v) for v in days])
             tv.insert("", tk.END, iid="sal", values=[LAB["sal"]] + [K.money(v) for v in sals])
@@ -901,15 +906,53 @@ class AmisContractDialog(tk.Toplevel):
                     pass
                 state["ed"] = None
 
+        def change_role(i, x, y, w, h):
+            kill()
+            cb = ttk.Combobox(tv, values=K.roles_list(self.conn), state="readonly")
+            cb.set(groups[i]["role"])
+            cb.place(x=x, y=y, width=max(w, 130), height=max(h, 22))
+            cb.focus_set()
+
+            def picked(ev=None):
+                name = cb.get().strip()
+                kill()
+                if not name:
+                    return
+                groups[i]["role"] = name
+                rate[i] = K.role_rate(self.conn, name)
+                try:
+                    tv.heading("g%d" % i, text=name)
+                except Exception:
+                    pass
+                save(True)
+            cb.bind("<<ComboboxSelected>>", picked)
+            cb.bind("<Return>", picked)
+            cb.bind("<Escape>", lambda ev: kill())
+            state["ed"] = cb
+
         def edit(ev):
-            if tv.identify_region(ev.x, ev.y) != "cell":
+            reg = tv.identify_region(ev.x, ev.y)
+            col = tv.identify_column(ev.x)
+            if not col or col == "#1":
+                return
+            try:
+                i = int(col[1:]) - 2
+            except (ValueError, TypeError):
+                return
+            if i < 0 or i >= len(groups):
+                return
+            if reg == "heading":
+                change_role(i, max(0, ev.x - 65), 0, 130, 24)
+                return
+            if reg != "cell":
                 return
             row = tv.identify_row(ev.y)
-            col = tv.identify_column(ev.x)
-            if row not in ("people", "days", "rate") or not col or col == "#1":
+            if row == "role":
+                bx = tv.bbox(row, col)
+                if bx:
+                    change_role(i, bx[0], bx[1], bx[2], bx[3])
                 return
-            i = int(col[1:]) - 2
-            if i < 0 or i >= len(groups):
+            if row not in ("people", "days", "rate"):
                 return
             bx = tv.bbox(row, col)
             if not bx:
