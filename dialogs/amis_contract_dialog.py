@@ -1114,37 +1114,116 @@ class AmisContractDialog(tk.Toplevel):
                 pass
 
     # ================= договор Word =================
-    def _doc_tab(self, f, sh, res):
+    def _save_doc_head(self, num, date, params=None):
+        """Номер и дата пишутся и в колонки, и в JSON параметров."""
         import json as _json
+        r = self.conn.execute("SELECT doc_params FROM amis_contracts WHERE id=?",
+                              (self._cid,)).fetchone()
+        try:
+            d = _json.loads((r[0] if r else "") or "{}")
+        except Exception:
+            d = {}
+        d["num"] = num
+        d["date"] = date
+        if params:
+            d.update(params)
+        self.conn.execute("UPDATE amis_contracts SET doc_num=?, doc_date=?, doc_params=? "
+                          "WHERE id=?", (num, date, _json.dumps(d, ensure_ascii=False), self._cid))
+        self.conn.commit()
+
+    def _doc_tab(self, f, sh, res):
         ct = res["contract"]
-        head = ttk.Frame(f); head.pack(fill="x")
-        ttk.Label(head, text="Договор № %s от %s" % (ct.get("doc_num") or "—",
-                                                    ct.get("doc_date") or "—"),
-                  font=("Arial", 11, "bold")).pack(side=tk.LEFT, padx=4)
-        ttk.Label(head, foreground="#0a58ca",
+        pr = K.doc_params(self.conn, self._cid)
+        top = ttk.Frame(f)
+        top.pack(fill="x")
+        ttk.Label(top, text="Номер договора:").pack(side=tk.LEFT, padx=(2, 4))
+        e_num = ttk.Entry(top, width=18)
+        e_num.insert(0, ct.get("doc_num") or pr.get("num") or "")
+        e_num.pack(side=tk.LEFT)
+        ttk.Label(top, text="Дата договора:").pack(side=tk.LEFT, padx=(12, 4))
+        try:
+            from dialogs.date_entry import DateEntry
+            e_date = DateEntry(top, width=12)
+        except Exception:
+            e_date = ttk.Entry(top, width=14)
+        e_date.delete(0, tk.END)
+        e_date.insert(0, K.pdate(ct.get("doc_date") or pr.get("date")) or "")
+        e_date.pack(side=tk.LEFT)
+        ttk.Button(top, text="Сохранить реквизиты",
+                   command=lambda: save(True)).pack(side=tk.LEFT, padx=10)
+        ttk.Label(top, foreground="#0a58ca",
                   text="Сумма договора с АМИС: %s (НДС %g%%)" % (
-                      K.money(res.get("contract_sum")), res["vat"] * 100)).pack(side=tk.LEFT, padx=16)
+                      K.money(res.get("contract_sum")), res["vat"] * 100)).pack(side=tk.LEFT, padx=12)
+
+        warn = ttk.Label(f, text="", font=("Arial", 11, "bold"), justify="left")
+        warn.pack(anchor="w", pady=(8, 2))
+        hint = ttk.Label(f, text="", foreground="#666", justify="left", wraplength=1200)
+        hint.pack(anchor="w")
+
+        def upd_warn():
+            n = e_num.get().strip()
+            d = K.pdate(e_date.get())
+            if not n or not d:
+                warn.config(foreground="#b02a37",
+                            text="⚠ ЗАПОЛНИ ПАРАМЕТРЫ ДОГОВОРА — укажите номер и дату договора")
+                hint.config(text="Без номера и даты файл договора не создаётся. "
+                                 "Проверьте также «Параметры договора»: объект, адрес работ, модель РСК, "
+                                 "инструктаж, гарантию, график платежей.")
+            else:
+                warn.config(foreground="#198754", text="✓ Реквизиты заполнены: № %s от %s" % (n, d))
+                hint.config(text="Проверьте «Параметры договора»: объект, адрес работ, модель РСК, "
+                                 "инструктаж, гарантию, график платежей — затем «Создать договор».")
+
         path = ct.get("doc_path") or ""
-        ttk.Label(f, text=("Файл: " + path) if path else "Файл ещё не создан — нажмите «Создать договор»",
-                  foreground="#666").pack(anchor="w", pady=(2, 4))
-        wrap = ttk.Frame(f); wrap.pack(fill="both", expand=True)
-        txt = tk.Text(wrap, wrap=tk.WORD, height=22)
+        lbl_path = ttk.Label(f, foreground="#666",
+                             text=("Файл: " + path) if path
+                                  else "Файл ещё не создан — заполните реквизиты и нажмите «Создать договор»")
+        lbl_path.pack(anchor="w", pady=(4, 4))
+
+        wrap = ttk.Frame(f)
+        wrap.pack(fill="both", expand=True)
+        txt = tk.Text(wrap, wrap=tk.WORD, height=20)
         vs = ttk.Scrollbar(wrap, orient=tk.VERTICAL, command=txt.yview)
         txt.configure(yscroll=vs.set)
         txt.pack(side=tk.LEFT, fill="both", expand=True)
         vs.pack(side=tk.RIGHT, fill="y")
-        try:
-            from dialogs import amis_contract_doc as D
-            pr = K.doc_params(self.conn, self._cid)
-            pr["sum"] = res.get("contract_sum")
-            txt.insert("1.0", D.to_text(D.blocks(res, pr)))
-        except Exception as e:
-            txt.insert("1.0", "Не удалось построить текст договора: %s" % e)
-        txt.config(state="disabled")
-        bar = ttk.Frame(f); bar.pack(fill="x", pady=(6, 0))
+
+        def fill_text():
+            txt.config(state="normal")
+            txt.delete("1.0", tk.END)
+            try:
+                from dialogs import amis_contract_doc as D
+                p = K.doc_params(self.conn, self._cid)
+                p["num"] = e_num.get().strip()
+                p["date"] = K.pdate(e_date.get())
+                p["sum"] = res.get("contract_sum")
+                txt.insert("1.0", D.to_text(D.blocks(res, p)))
+            except Exception as e:
+                txt.insert("1.0", "Не удалось построить текст договора: %s" % e)
+            txt.config(state="disabled")
+
+        def save(rebuild=False):
+            n = e_num.get().strip()
+            d = K.pdate(e_date.get())
+            self._save_doc_head(n, d)
+            if rebuild:
+                self.reload()
+            else:
+                upd_warn()
+                fill_text()
+        e_num.bind("<Return>", lambda e: save(True))
+        e_num.bind("<FocusOut>", lambda e: save(False))
+        if not hasattr(e_date, "entry"):
+            e_date.bind("<Return>", lambda e: save(True))
+            e_date.bind("<FocusOut>", lambda e: save(False))
+
+        bar = ttk.Frame(f)
+        bar.pack(fill="x", pady=(6, 0))
         ttk.Button(bar, text="Создать / пересоздать договор", command=self.make_doc).pack(side=tk.LEFT, padx=3)
         ttk.Button(bar, text="Открыть в Word", command=self.open_doc).pack(side=tk.LEFT, padx=3)
         ttk.Button(bar, text="Параметры договора", command=self.doc_params).pack(side=tk.LEFT, padx=3)
+        upd_warn()
+        fill_text()
 
     def make_doc(self):
         if not self._cid:
