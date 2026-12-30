@@ -580,8 +580,30 @@ def apply_signer(d):
     if post:
         d["sign_post"] = post
     num = str(d.get("poa_num") or "").strip()
-    date = pdate(d.get("poa_date"))
+    date = _dstr(d.get("poa_date"))
     if num or date:
         d["customer_basis"] = "Доверенности № %s%s" % (
             num or "б/н", (" от " + date + " г.") if date else "")
     return d
+
+
+def _dstr(v):
+    """Дата как строка ДД.ММ.ГГГГ. Пустое значение остаётся пустым.
+
+    В отличие от _pdate (возвращает datetime для арифметики дат),
+    здесь нужен именно текст — для подстановки в формулировки договора.
+    """
+    if v is None or v == "":
+        return ""
+    if isinstance(v, datetime):
+        return v.strftime("%d.%m.%Y")
+    t = str(v).strip()
+    if not t:
+        return ""
+    for f in ("%d.%m.%Y", "%d.%m.%y", "%d-%m-%y", "%d-%m-%Y",
+              "%Y-%m-%d", "%Y-%m-%d %H:%M:%S", "%d/%m/%Y"):
+        try:
+            return datetime.strptime(t, f).strftime("%d.%m.%Y")
+        except ValueError:
+            pass
+    return t
