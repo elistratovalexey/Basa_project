@@ -1257,10 +1257,12 @@ class AmisContractDialog(tk.Toplevel):
         tv.bind("<Double-1>", edit)
 
     # ---------- редактирование строк ----------
-    def _row_form(self, title, fields, values, on_ok, combos=None, links=None, hint="", plus=None):
+    def _row_form(self, title, fields, values, on_ok, combos=None, links=None, hint="", plus=None,
+                  dates=None):
         combos = combos or {}
         links = links or []
         plus = plus or {}
+        dates = dates or []
         w = tk.Toplevel(self)
         w.title(title)
         w.geometry("580x%d" % (80 + 34 * len(fields) + (26 if hint else 0)))
@@ -1279,6 +1281,15 @@ class AmisContractDialog(tk.Toplevel):
                 if k in plus:
                     ttk.Button(host, text="+", width=2,
                                command=lambda kk=k, cb=e: plus[kk](cb)).pack(side=tk.RIGHT, padx=(4, 0))
+            elif k in dates:
+                try:
+                    from dialogs.date_entry import DateEntry
+                    e = DateEntry(w, width=14)
+                except Exception:
+                    e = ttk.Entry(w, width=16)
+                e.delete(0, tk.END)
+                e.insert(0, str(values.get(k, "") or ""))
+                e.grid(row=i, column=1, sticky="w", padx=8)
             else:
                 e = ttk.Entry(w, width=44)
                 e.insert(0, str(values.get(k, "")))
@@ -1694,19 +1705,44 @@ class AmisContractDialog(tk.Toplevel):
         if not self._cid:
             return
         pr = K.doc_params(self.conn, self._cid)
-        fields = [("city", "Город"), ("rsk", "Модель РСК"), ("object", "Объект (заказчик работ)"),
-                  ("address", "Адрес выполнения работ"), ("trainees", "Инструктаж, человек"),
-                  ("train_days", "Инструктаж, рабочих дней"), ("test_items", "Изделий на тестировании"),
+        text_keys = ("city", "rsk", "object", "address", "deadline",
+                     "signer_name", "signer_post", "poa_num",
+                     "signer_name_gen", "signer_post_gen")
+        fields = [("city", "Город"), ("rsk", "Модель РСК"),
+                  ("object", "Объект (заказчик работ)"),
+                  ("address", "Адрес выполнения работ"),
+                  ("signer_name", "Подписант ВЕКТОР: ФИО"),
+                  ("signer_post", "Должность подписанта"),
+                  ("poa_num", "Доверенность №"),
+                  ("poa_date", "Доверенность от (дата)"),
+                  ("signer_name_gen", "ФИО в род. падеже (пусто — авто)"),
+                  ("signer_post_gen", "Должность в род. падеже (пусто — авто)"),
+                  ("trainees", "Инструктаж, человек"),
+                  ("train_days", "Инструктаж, рабочих дней"),
+                  ("test_items", "Изделий на тестировании"),
                   ("warranty", "Гарантия, месяцев"), ("air", "Давление воздуха, атм"),
-                  ("power", "Мощность электросети, кВт"), ("pay_count", "Платежей в графике"),
-                  ("pay_offset", "Смещение первого платежа, мес."), ("deadline", "Срок по спецификации")]
+                  ("power", "Мощность электросети, кВт"),
+                  ("pay_count", "Платежей в графике"),
+                  ("pay_offset", "Смещение первого платежа, мес."),
+                  ("spec_amis_only", "В приложении только АМИС (1=да, 0=все)"),
+                  ("deadline", "Срок по спецификации")]
         vals = {k: pr.get(k) for k, _ in fields}
+        vals["poa_date"] = K.pdate(pr.get("poa_date"))
 
         def ok(v):
+            import json as _json
             d = dict(pr)
             for k, _ in fields:
-                d[k] = v[k] if k in ("city", "rsk", "object", "address", "deadline") else K.num(v[k])
+                if k in text_keys:
+                    d[k] = v[k]
+                elif k == "poa_date":
+                    d[k] = K.pdate(v[k])
+                else:
+                    d[k] = K.num(v[k])
             self.conn.execute("UPDATE amis_contracts SET doc_params=? WHERE id=?",
-                              (__import__("json").dumps(d, ensure_ascii=False), self._cid))
+                              (_json.dumps(d, ensure_ascii=False), self._cid))
             self.conn.commit()
-        self._row_form("Параметры договора", fields, vals, ok)
+        self._row_form("Параметры договора", fields, vals, ok, dates=["poa_date"],
+                       hint="Подписант и доверенность подставляются в преамбулу договора и в подписи. "
+                            "Родительный падеж и инициалы считаются автоматически — поля «в род. падеже» "
+                            "заполняйте только если автоподстановка неверна.")

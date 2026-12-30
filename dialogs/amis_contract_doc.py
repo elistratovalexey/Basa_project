@@ -12,6 +12,10 @@ DEFAULT_DOC = {
     "num": "", "date": "", "city": "Москва",
     "customer": "Общество с ограниченной ответственностью «ВЕКТОР ГРУПП» (ООО «ВЕКТОР ГРУПП»)",
     "customer_role": "Заказчик",
+    "signer_name": "Кудрявицкий Алексей Евгеньевич",
+    "signer_post": "Руководитель отдела автоматизации",
+    "signer_name_gen": "", "signer_post_gen": "",
+    "poa_num": "б/н", "poa_date": "01.09.2025",
     "customer_sign": "Руководителя отдела автоматизации Кудрявицкого Алексея Евгеньевича",
     "customer_basis": "Доверенности б/н от 01.09.2025 г.",
     "contractor": "Общество с ограниченной ответственностью «Производственная Компания "
@@ -23,6 +27,7 @@ DEFAULT_DOC = {
     "object": "ООО «ЦЕНТРОТЕХ»",
     "address": "Свердловская область, ЗАТО г. Новоуральск, ул. Дзержинского, д. 2 "
                "(1-я промплощадка АО «УЭХК», зд. 1а)",
+    "spec_amis_only": 1,
     "trainees": 4, "train_days": 5, "test_items": 10, "warranty": 12,
     "air": 6, "power": 30,
     "pay_count": 4, "pay_offset": 2, "pay_dates": [],
@@ -164,17 +169,49 @@ def pay_schedule(total, pr):
     return out
 
 
+def _f(v, d=0.0):
+    try:
+        return float(str(v).replace(" ", "").replace("\u00a0", "").replace(",", "."))
+    except (TypeError, ValueError):
+        return d
+
+
+def _is_amis(owner):
+    t = str(owner or "").lower()
+    return "амис" in t or "amis" in t
+
+
 def spec_rows(res, pr):
+    """Спецификация Приложения № 1: только позиции АМИС, итог = сумма договора."""
     rows = pr.get("spec") or []
     if rows:
-        return [(r.get("name", ""), float(r.get("qty") or 1), float(r.get("sum") or 0),
+        return [(r.get("name", ""), _f(r.get("qty"), 1) or 1, _f(r.get("sum")),
                  r.get("deadline") or pr.get("deadline") or "") for r in rows]
-    share = float(res["norms"].get("amis_share") or 50) / 100.0
-    k = (1 + res["vat"]) * share
+    total = _f(pr.get("sum")) or _f(res.get("contract_sum"))
+    dl = pr.get("deadline") or ""
+    src = res.get("alloc") or []
+    if src:
+        items = [(a.get("owner"), a.get("name"), _f(a.get("qty"), 1) or 1, _f(a.get("sale")))
+                 for a in src]
+    else:
+        items = [(o, n, _f(q, 1) or 1, _f(v))
+                 for (o, n, q, prb, pe, v) in (res.get("sell_rows") or [])]
+    if _f(pr.get("spec_amis_only"), 1) > 0:
+        amis = [it for it in items if _is_amis(it[0])]
+        if amis:
+            items = amis
+    base = sum(it[3] for it in items)
+    if not items or base <= 0:
+        return [("Работы: монтаж, пусконаладка, инструктаж эксплуатирующего и "
+                 "обслуживающего персонала, ввод Оборудования в эксплуатацию", 1.0, total, dl)]
+    k = total / base
+    vals = [round(it[3] * k, 2) for it in items]
+    diff = round(total - sum(vals), 2)
+    if vals and abs(diff) >= 0.01:
+        vals[-1] = round(vals[-1] + diff, 2)
     out = []
-    for own, name, q, prb, pe, v in res["sell_rows"]:
-        q = float(q or 1)
-        out.append((name.replace("\n", " "), q, v * k, pr.get("deadline") or ""))
+    for i, (own, name, q, v) in enumerate(items):
+        out.append((str(name or "").replace("\n", " ").strip(), q, vals[i], dl))
     return out
 
 
@@ -298,7 +335,8 @@ def blocks(res, pr):
           ("p", "8.5. При изменении реквизитов сторона обязана оповестить другую сторону "
                 "в течение трёх дней."),
           ("h2", "9. ЮРИДИЧЕСКИЕ АДРЕСА И РЕКВИЗИТЫ СТОРОН"),
-          ("table", [["Заказчик:\n" + pr["req_customer"] + "\n\n________________ " + pr["sign_customer"],
+          ("table", [["Заказчик:\n" + pr["req_customer"] + "\n"
+                      + (pr.get("sign_post") or "") + "\n\n________________ " + pr["sign_customer"],
                       "Подрядчик:\n" + pr["req_contractor"] + "\n\n________________ " + pr["sign_contractor"]]],
            [4750, 4750]),
           ("pagebreak", ""),
@@ -318,7 +356,8 @@ def blocks(res, pr):
                money(tot - tot / (1 + _v) if _v else 0), ""])
     B.append(("table", sp, [3600, 800, 1700, 1700, 1700], True))
     B += [("h2", "ПОДПИСИ СТОРОН"),
-          ("table", [["ЗАКАЗЧИК: ООО «ВЕКТОР ГРУПП»\nРуководитель отдела автоматизации\n\n"
+          ("table", [["ЗАКАЗЧИК: ООО «ВЕКТОР ГРУПП»\n"
+                      + (pr.get("sign_post") or "Руководитель отдела автоматизации") + "\n\n"
                       "________________ " + pr["sign_customer"],
                       "ПОДРЯДЧИК: ООО «ПК «АМИС»\nГенеральный директор\n\n"
                       "________________ " + pr["sign_contractor"]]], [4750, 4750])]
@@ -443,3 +482,106 @@ def to_docx(path, B):
         z.writestr("word/_rels/document.xml.rels", drels)
         z.writestr("word/styles.xml", styles)
     return path
+
+
+_POST_GEN = {
+    "руководитель": "руководителя", "генеральный": "генерального",
+    "директор": "директора", "заместитель": "заместителя",
+    "начальник": "начальника", "главный": "главного", "инженер": "инженера",
+    "менеджер": "менеджера", "президент": "президента", "управляющий": "управляющего",
+    "коммерческий": "коммерческого", "исполнительный": "исполнительного",
+    "технический": "технического", "первый": "первого", "старший": "старшего",
+    "ведущий": "ведущего", "специалист": "специалиста", "мастер": "мастера",
+}
+
+
+def _case(w, ref):
+    return (w[0].upper() + w[1:]) if ref[:1].isupper() else w
+
+
+def post_genitive(post):
+    """Должность в родительный падеж (по словарю первых слов)."""
+    out = []
+    for w in str(post or "").split():
+        key = w.lower().strip(".,")
+        out.append(_case(_POST_GEN[key], w) if key in _POST_GEN else w)
+    return " ".join(out)
+
+
+def _female(parts):
+    if len(parts) >= 3:
+        p = parts[2].lower()
+        if p.endswith(("вна", "чна", "кызы")):
+            return True
+    return False
+
+
+def _gen_word(w, idx, female):
+    low = w.lower()
+    if idx >= 2:
+        if low.endswith(("вич", "ич")):
+            return w + "а"
+        if low.endswith(("вна", "чна")):
+            return w[:-1] + "ы"
+        return w
+    if idx == 0:
+        if female and low.endswith(("ова", "ева", "ина", "ына", "ёва")):
+            return w + "ой"
+        if low.endswith(("ский", "цкий", "ской", "цкой")):
+            return w[:-2] + ("ого" if low.endswith(("ский", "цкий")) else "ой")
+        if low.endswith(("ый", "ой", "ий")) and not female:
+            return w[:-2] + ("его" if low[-3] in "гкхжшщчц" else "ого")
+        if low.endswith(("ов", "ев", "ёв", "ин", "ын")):
+            return w + "а"
+        return w
+    if low.endswith("ия"):
+        return w[:-1] + "и"
+    if low.endswith("й"):
+        return w[:-1] + "я"
+    if low.endswith("ь"):
+        return w[:-1] + "я"
+    if low.endswith("а"):
+        return w[:-1] + ("и" if low[-2] in "гкхжшщчц" else "ы")
+    if low.endswith("я"):
+        return w[:-1] + "и"
+    if low and low[-1] not in "аеёиоуыэюя":
+        return w + "а"
+    return w
+
+
+def fio_genitive(fio):
+    """ФИО в родительный падеж: Кудрявицкий Алексей Евгеньевич -> ...ого ...я ...а."""
+    parts = str(fio or "").split()
+    if not parts:
+        return ""
+    fem = _female(parts)
+    return " ".join(_gen_word(w, i, fem) for i, w in enumerate(parts))
+
+
+def fio_initials(fio):
+    """Кудрявицкий Алексей Евгеньевич -> А. Е. Кудрявицкий."""
+    parts = str(fio or "").split()
+    if not parts:
+        return ""
+    if len(parts) == 1:
+        return parts[0]
+    return " ".join(p[0].upper() + "." for p in parts[1:]) + " " + parts[0]
+
+
+def apply_signer(d):
+    """Собирает строки преамбулы и подписи из полей подписанта."""
+    name = str(d.get("signer_name") or "").strip()
+    post = str(d.get("signer_post") or "").strip()
+    if name:
+        gen = str(d.get("signer_name_gen") or "").strip() or fio_genitive(name)
+        pgen = str(d.get("signer_post_gen") or "").strip() or post_genitive(post)
+        d["customer_sign"] = (pgen + " " + gen).strip()
+        d["sign_customer"] = fio_initials(name)
+    if post:
+        d["sign_post"] = post
+    num = str(d.get("poa_num") or "").strip()
+    date = pdate(d.get("poa_date"))
+    if num or date:
+        d["customer_basis"] = "Доверенности № %s%s" % (
+            num or "б/н", (" от " + date + " г.") if date else "")
+    return d
