@@ -186,26 +186,14 @@ def staff_cost(data, nm):
 
 
 def trip_cost(data, nm):
-    t = data.get("trip") or {}
-    if not t:
-        return 0.0, []
-    days, people = num(t.get("days")), num(t.get("people"))
-    if days <= 0 or people <= 0:
-        return 0.0, []
-    pd = num(t.get("per_diem"), num(nm.get("per_diem")))
-    ho = num(t.get("hotel"), num(nm.get("hotel")))
-    fl = num(t.get("flight"), num(nm.get("flight")))
-    tx = num(t.get("taxi"), num(nm.get("taxi")))
-    role = t.get("role") or "Слесарь"
-    rate = num(t.get("rate")) or day_rate(role, nm)
-    trip_sum = days * people * (pd + ho) + people * (tx + fl)
-    salary = days * people * rate
-    total = trip_sum + salary
-    return total, [("Командировочные", days, people, pd, days * people * pd),
-                   ("Гостиница", days, people, ho, days * people * ho),
-                   ("Такси", 1, people, tx, people * tx),
-                   ("Перелёт/переезд", 1, people, fl, people * fl),
-                   ("ЗП (%s)" % role, days, people, rate, salary)]
+    """Командировки по всем группам ролей."""
+    c = trip_calc(data, nm)
+    rows = []
+    for role, d, p, rate, tr, sal, tot in c["detail"]:
+        rows.append(("%s · командировка" % role, d, p,
+                     c["rates"]["per_diem"] + c["rates"]["hotel"], tr))
+        rows.append(("%s · ЗП" % role, d, p, rate, sal))
+    return c["total"], rows
 
 
 def sheet_total(data, nm):
@@ -219,15 +207,8 @@ def sheet_total(data, nm):
     pct = num(data.get("unforeseen_pct"), num(nm.get("unforeseen_pct"), 40))
     unf = sub * pct / 100.0
     total = sub + unf
-    tt = data.get("trip") or {}
-    days, people = num(tt.get("days")), num(tt.get("people"))
-    role = tt.get("role") or "Слесарь"
-    trate = num(tt.get("rate")) or day_rate(role, nm)
-    tsum = (days * people * (num(tt.get("per_diem"), num(nm.get("per_diem")))
-                             + num(tt.get("hotel"), num(nm.get("hotel"))))
-            + people * (num(tt.get("taxi"), num(nm.get("taxi")))
-                        + num(tt.get("flight"), num(nm.get("flight"))))) if days and people else 0.0
-    tsal = days * people * trate if days and people else 0.0
+    _tc = trip_calc(data, nm)
+    tsum, tsal = _tc["travel"], _tc["salary"]
     return {"rows": rows, "base": base, "staff": st, "staff_rows": srows,
             "trip": tp, "trip_rows": trows, "trip_travel": tsum, "trip_salary": tsal,
             "unforeseen": unf, "pct": pct, "total": total}
@@ -978,3 +959,50 @@ def project_entity(conn, project):
 def doc_project(cid, conn):
     r = conn.execute("SELECT project_name FROM amis_contracts WHERE id=?", (cid,)).fetchone()
     return (r[0] if r else "") or ""
+
+
+def trip_rates(data, nm):
+    """Общие ставки командировки на листе."""
+    t = data.get("trip") or {}
+    return {"per_diem": num(t.get("per_diem"), num(nm.get("per_diem"))),
+            "hotel": num(t.get("hotel"), num(nm.get("hotel"))),
+            "taxi": num(t.get("taxi"), num(nm.get("taxi"))),
+            "flight": num(t.get("flight"), num(nm.get("flight")))}
+
+
+def trip_groups(data, nm):
+    """Список групп: роль, дней, человек, ставка. Старый формат — одна группа."""
+    gs = data.get("trip_groups")
+    t = data.get("trip") or {}
+    if not gs:
+        if num(t.get("days")) > 0 or num(t.get("people")) > 0:
+            gs = [{"role": t.get("role") or "Слесарь", "days": num(t.get("days")),
+                   "people": num(t.get("people")), "rate": num(t.get("rate"))}]
+        else:
+            gs = []
+    out = []
+    for g in gs:
+        role = g.get("role") or "Слесарь"
+        out.append({"role": role, "days": num(g.get("days")),
+                    "people": num(g.get("people")),
+                    "rate": num(g.get("rate")) or day_rate(role, nm)})
+    return out
+
+
+def trip_calc(data, nm):
+    """Расходы и ЗП по всем группам командировки."""
+    gs = trip_groups(data, nm)
+    r = trip_rates(data, nm)
+    travel = salary = 0.0
+    detail = []
+    for g in gs:
+        d, p, rate = g["days"], g["people"], g["rate"]
+        if d <= 0 or p <= 0:
+            continue
+        tr = d * p * (r["per_diem"] + r["hotel"]) + p * (r["taxi"] + r["flight"])
+        sal = d * p * rate
+        travel += tr
+        salary += sal
+        detail.append((g["role"], d, p, rate, tr, sal, tr + sal))
+    return {"travel": travel, "salary": salary, "total": travel + salary,
+            "groups": gs, "rates": r, "detail": detail}
